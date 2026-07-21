@@ -1,5 +1,6 @@
 pub mod alerts;
 pub mod audit;
+pub mod authorization;
 pub mod auto_strategy;
 pub mod config;
 pub mod control_plane;

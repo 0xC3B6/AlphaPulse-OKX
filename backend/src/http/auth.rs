@@ -14,15 +14,16 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
+    audit::{AuditOutcome, AuditRepository, NewAuditEvent},
     config::{AppConfig, AppEnvironment},
+    http::middleware::resolve_request_id,
     oidc::{OidcLoginService, PendingInviteStore, VerifiedIdentity},
-    session::{SessionPolicy, SessionStore, SESSION_COOKIE_NAME},
+    session::{session_cookie_name as configured_session_cookie_name, SessionPolicy, SessionStore},
     tenancy::{UserId, WorkspaceId},
 };
 
 const PENDING_COOKIE_PRODUCTION: &str = "__Host-alphapulse_pending_invite";
 const PENDING_COOKIE_DEVELOPMENT: &str = "alphapulse_pending_invite";
-const SESSION_COOKIE_DEVELOPMENT: &str = "alphapulse_session";
 const LEGACY_USER_ID: &str = "00000000-0000-4000-8000-000000000001";
 
 #[derive(Clone)]
@@ -31,6 +32,7 @@ pub struct AuthServices {
     login: Arc<OidcLoginService>,
     pending_invites: PendingInviteStore,
     sessions: SessionStore,
+    audit: AuditRepository,
     production: bool,
     beta_entitlement_days: i64,
     session_max_age_secs: i64,
@@ -45,7 +47,7 @@ impl AuthServices {
     ) -> Self {
         let production = config.environment == AppEnvironment::Production;
         Self {
-            repository: AuthRepository { pool },
+            repository: AuthRepository { pool: pool.clone() },
             login,
             pending_invites: PendingInviteStore::new(redis.clone(), "ap:auth", 10 * 60 * 1_000),
             sessions: SessionStore::new(
@@ -59,6 +61,7 @@ impl AuthServices {
             production,
             beta_entitlement_days: config.beta_entitlement_days,
             session_max_age_secs: config.session_absolute_timeout_ms / 1_000,
+            audit: AuditRepository::new(pool),
         }
     }
 }
@@ -112,7 +115,9 @@ struct CallbackQuery {
 async fn callback(
     State(services): State<Arc<AuthServices>>,
     Query(query): Query<CallbackQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, AuthHttpError> {
+    let request_id = resolve_request_id(&headers);
     let now_ms = Utc::now().timestamp_millis();
     let (identity, pending_handle) = services
         .login
@@ -135,12 +140,34 @@ async fn callback(
             invitation_id,
             now_ms,
             services.beta_entitlement_days,
+            &request_id,
         )
         .await?;
     let credentials = services
         .sessions
         .create(context.user_id, context.workspace_id, now_ms)
         .await?;
+    if services
+        .audit
+        .append(NewAuditEvent {
+            event_id: Uuid::new_v4(),
+            actor_user_id: Some(context.user_id),
+            workspace_id: Some(context.workspace_id),
+            action: "auth.login".to_string(),
+            target_type: "session".to_string(),
+            target_id: None,
+            outcome: AuditOutcome::Success,
+            reason: None,
+            request_id: Some(request_id),
+            metadata: Default::default(),
+            created_at_ms: now_ms,
+        })
+        .await
+        .is_err()
+    {
+        let _ = services.sessions.revoke(&credentials.session_token).await;
+        return Err(AuthHttpError::Internal);
+    }
     Ok(redirect_with_cookies(
         "/",
         &[
@@ -158,8 +185,36 @@ async fn logout(
     State(services): State<Arc<AuthServices>>,
     headers: HeaderMap,
 ) -> Result<Response, AuthHttpError> {
+    let request_id = resolve_request_id(&headers);
     if let Some(token) = cookie_value(&headers, session_cookie_name(&services)) {
+        let csrf = headers
+            .get("x-csrf-token")
+            .and_then(|value| value.to_str().ok());
+        let session = services
+            .sessions
+            .authenticate(&token, csrf, true, Utc::now().timestamp_millis())
+            .await?;
         services.sessions.revoke(&token).await?;
+        if services
+            .audit
+            .append(NewAuditEvent {
+                event_id: Uuid::new_v4(),
+                actor_user_id: Some(session.user_id),
+                workspace_id: Some(session.workspace_id),
+                action: "auth.logout".to_string(),
+                target_type: "session".to_string(),
+                target_id: None,
+                outcome: AuditOutcome::Success,
+                reason: None,
+                request_id: Some(request_id),
+                metadata: Default::default(),
+                created_at_ms: Utc::now().timestamp_millis(),
+            })
+            .await
+            .is_err()
+        {
+            tracing::error!("failed to persist logout audit event");
+        }
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().append(
@@ -216,6 +271,7 @@ impl AuthRepository {
         invitation_id: Option<Uuid>,
         now_ms: i64,
         beta_entitlement_days: i64,
+        request_id: &str,
     ) -> Result<LoginContext, AuthHttpError> {
         if !identity.email_verified {
             return Err(AuthHttpError::IdentityRejected);
@@ -224,8 +280,14 @@ impl AuthRepository {
             return Ok(context);
         }
         let invitation_id = invitation_id.ok_or(AuthHttpError::InvitationRequired)?;
-        self.provision(identity, invitation_id, now_ms, beta_entitlement_days)
-            .await
+        self.provision(
+            identity,
+            invitation_id,
+            now_ms,
+            beta_entitlement_days,
+            request_id,
+        )
+        .await
     }
 
     async fn find_existing(
@@ -276,6 +338,7 @@ impl AuthRepository {
         invitation_id: Uuid,
         now_ms: i64,
         beta_entitlement_days: i64,
+        request_id: &str,
     ) -> Result<LoginContext, AuthHttpError> {
         let mut transaction = self.pool.begin().await?;
         let invitation = sqlx::query_as::<_, (String, i64, Option<String>, Option<Uuid>, bool)>(
@@ -426,6 +489,21 @@ impl AuthRepository {
         .bind(now_ms)
         .execute(&mut *transaction)
         .await?;
+        sqlx::query(
+            "INSERT INTO audit_events \
+             (id, actor_user_id, workspace_id, action, target_type, target_id, outcome, \
+              request_id, metadata_json, created_at_ms) \
+             VALUES ($1, $2, $3, 'auth.invitation.redeem', 'invitation', $4, 'success', \
+                     $5, '{}'::JSONB, $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(user_id.as_uuid())
+        .bind(workspace_id.as_uuid())
+        .bind(invitation_id.to_string())
+        .bind(request_id)
+        .bind(now_ms)
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         Ok(LoginContext {
             user_id,
@@ -480,8 +558,13 @@ impl From<crate::oidc::OidcError> for AuthHttpError {
 }
 
 impl From<crate::session::SessionError> for AuthHttpError {
-    fn from(_: crate::session::SessionError) -> Self {
-        Self::Internal
+    fn from(error: crate::session::SessionError) -> Self {
+        match error {
+            crate::session::SessionError::NotFound
+            | crate::session::SessionError::Expired
+            | crate::session::SessionError::CsrfMismatch => Self::InvalidAuthFlow,
+            crate::session::SessionError::Backend(_) => Self::Internal,
+        }
     }
 }
 
@@ -529,11 +612,7 @@ fn pending_cookie_name(services: &AuthServices) -> &'static str {
 }
 
 fn session_cookie_name(services: &AuthServices) -> &'static str {
-    if services.production {
-        SESSION_COOKIE_NAME
-    } else {
-        SESSION_COOKIE_DEVELOPMENT
-    }
+    configured_session_cookie_name(services.production)
 }
 
 fn pending_cookie(services: &AuthServices, value: &str, max_age: i64) -> String {

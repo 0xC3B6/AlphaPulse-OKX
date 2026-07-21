@@ -56,7 +56,7 @@ impl UserStatus {
         }
     }
 
-    fn from_database(value: &str) -> Result<Self, ControlPlaneError> {
+    pub fn from_database(value: &str) -> Result<Self, ControlPlaneError> {
         match value {
             "pending_claim" => Ok(Self::PendingClaim),
             "active" => Ok(Self::Active),
@@ -84,7 +84,7 @@ impl WorkspaceStatus {
         }
     }
 
-    fn from_database(value: &str) -> Result<Self, ControlPlaneError> {
+    pub fn from_database(value: &str) -> Result<Self, ControlPlaneError> {
         match value {
             "active" => Ok(Self::Active),
             "suspended" => Ok(Self::Suspended),
@@ -130,6 +130,14 @@ impl PlatformRole {
         match self {
             Self::PlatformAdmin => "platform_admin",
             Self::AuditReader => "audit_reader",
+        }
+    }
+
+    pub fn from_database(value: &str) -> Result<Self, ControlPlaneError> {
+        match value {
+            "platform_admin" => Ok(Self::PlatformAdmin),
+            "audit_reader" => Ok(Self::AuditReader),
+            _ => Err(ControlPlaneError::stored("platform role", value)),
         }
     }
 }

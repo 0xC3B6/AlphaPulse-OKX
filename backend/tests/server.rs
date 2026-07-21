@@ -38,3 +38,20 @@ async fn snapshot_route_returns_empty_symbol_list_initially() {
 
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn auth_disabled_build_does_not_expose_bootstrap_without_middleware() {
+    let router = build_router(AppConfig::default(), RadarState::default());
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/bootstrap")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}

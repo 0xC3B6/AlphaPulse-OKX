@@ -339,7 +339,13 @@ async fn invite_only_registration_is_one_time_atomic_and_collision_safe() {
         .query_async::<_, bool>(&mut redis_connection)
         .await
         .unwrap());
-    let logout_response = post(&owner_app, "/api/auth/logout", Some(session_cookie_pair)).await;
+    let logout_response = post(
+        &owner_app,
+        "/api/auth/logout",
+        Some(session_cookie_pair),
+        Some(&session_store_csrf(session_token)),
+    )
+    .await;
     assert_eq!(logout_response.status(), StatusCode::NO_CONTENT);
     let cleared_session = response_cookie(&logout_response, "__Host-alphapulse_session")
         .expect("logout must clear the session cookie");
@@ -349,6 +355,15 @@ async fn invite_only_registration_is_one_time_atomic_and_collision_safe() {
         .query_async::<_, bool>(&mut redis_connection)
         .await
         .unwrap());
+    let audit_actions = sqlx::query_scalar::<_, String>(
+        "SELECT action FROM audit_events WHERE actor_user_id IS NOT NULL ORDER BY created_at_ms, action",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(audit_actions.contains(&"auth.invitation.redeem".to_string()));
+    assert!(audit_actions.contains(&"auth.login".to_string()));
+    assert!(audit_actions.contains(&"auth.logout".to_string()));
 
     let losing_callback = get(
         &other_app,
@@ -515,7 +530,10 @@ fn response_cookie(response: &axum::response::Response, name: &str) -> Option<St
 }
 
 async fn get(app: &Router, uri: &str, cookie: Option<&str>) -> axum::response::Response {
-    let mut request = Request::builder().method("GET").uri(uri);
+    let mut request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("x-request-id", "auth-test-request");
     if let Some(cookie) = cookie {
         request = request.header(header::COOKIE, cookie);
     }
@@ -525,15 +543,33 @@ async fn get(app: &Router, uri: &str, cookie: Option<&str>) -> axum::response::R
         .unwrap()
 }
 
-async fn post(app: &Router, uri: &str, cookie: Option<&str>) -> axum::response::Response {
-    let mut request = Request::builder().method("POST").uri(uri);
+async fn post(
+    app: &Router,
+    uri: &str,
+    cookie: Option<&str>,
+    csrf: Option<&str>,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("x-request-id", "auth-test-request");
     if let Some(cookie) = cookie {
         request = request.header(header::COOKIE, cookie);
+    }
+    if let Some(csrf) = csrf {
+        request = request.header("x-csrf-token", csrf);
     }
     app.clone()
         .oneshot(request.body(Body::empty()).unwrap())
         .await
         .unwrap()
+}
+
+fn session_store_csrf(session_token: &str) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(format!("alphapulse.csrf.v1:{session_token}").as_bytes())
+    )
 }
 
 async fn insert_invitation(

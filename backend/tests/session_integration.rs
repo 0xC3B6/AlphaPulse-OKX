@@ -27,6 +27,10 @@ async fn stores_only_token_hashes_and_enforces_idle_absolute_and_csrf_limits() {
     let workspace_id = WorkspaceId::from_str(WORKSPACE_ID).unwrap();
 
     let credentials = store.create(user_id, workspace_id, 10_000).await.unwrap();
+    assert_eq!(
+        store.csrf_token(&credentials.session_token),
+        credentials.csrf_token
+    );
     assert!(!credentials.session_token.contains(USER_ID));
     assert!(!credentials.csrf_token.contains(WORKSPACE_ID));
     let mut connection = client.get_multiplexed_async_connection().await.unwrap();

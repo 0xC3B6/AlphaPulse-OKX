@@ -6,8 +6,17 @@ use uuid::Uuid;
 use crate::tenancy::{UserId, WorkspaceId};
 
 pub const SESSION_COOKIE_NAME: &str = "__Host-alphapulse_session";
+pub const DEVELOPMENT_SESSION_COOKIE_NAME: &str = "alphapulse_session";
 pub const DEFAULT_IDLE_TIMEOUT_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const DEFAULT_ABSOLUTE_TIMEOUT_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+
+pub const fn session_cookie_name(production: bool) -> &'static str {
+    if production {
+        SESSION_COOKIE_NAME
+    } else {
+        DEVELOPMENT_SESSION_COOKIE_NAME
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionPolicy {
@@ -97,9 +106,10 @@ impl SessionStore {
         workspace_id: WorkspaceId,
         now_ms: i64,
     ) -> Result<SessionCredentials, SessionError> {
+        let session_token = random_secret();
         let credentials = SessionCredentials {
-            session_token: random_secret(),
-            csrf_token: random_secret(),
+            csrf_token: csrf_token_for_session(&session_token),
+            session_token,
         };
         let absolute_expires_at_ms = now_ms.saturating_add(self.policy.absolute_timeout_ms);
         let idle_expires_at_ms = now_ms
@@ -151,6 +161,10 @@ impl SessionStore {
         self.touch_record(&mut connection, &session_hash, &record, now_ms)
             .await?;
         Ok(record)
+    }
+
+    pub fn csrf_token(&self, session_token: &str) -> String {
+        csrf_token_for_session(session_token)
     }
 
     pub async fn rotate(
@@ -298,6 +312,10 @@ fn random_secret() -> String {
 
 fn hash_secret(secret: &str) -> String {
     format!("{:x}", Sha256::digest(secret.as_bytes()))
+}
+
+fn csrf_token_for_session(session_token: &str) -> String {
+    hash_secret(&format!("alphapulse.csrf.v1:{session_token}"))
 }
 
 fn ttl_seconds(expires_at_ms: i64, now_ms: i64) -> u64 {

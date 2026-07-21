@@ -19,6 +19,7 @@ use crate::{
     config::{AppConfig, AuthMode},
     domain::{ChartSnapshot, Timeframe},
     http::auth::AuthServices,
+    http::middleware::RequestAuthServices,
     indicators::{fvg::detect_fvgs, patterns::detect_patterns},
     macro_cycle,
     oidc::{DiscoveryOidcProvider, OidcLoginService, RedisOidcFlowStore},
@@ -28,6 +29,7 @@ use crate::{
     runtime,
     state::{BackendEvent, PaperTransitionError, RadarState},
     strategy_identity::StrategyIdentity,
+    trading_settings::TradingSettingsRepository,
     valuation::CoinglassValuationClient,
 };
 
@@ -39,6 +41,13 @@ struct AppCtx {
     macro_cache: Arc<Mutex<macro_cycle::BtcMacroSnapshotCache>>,
 }
 
+#[derive(Clone)]
+struct AuthRuntime {
+    routes: Arc<AuthServices>,
+    requests: Arc<RequestAuthServices>,
+    trading_settings: TradingSettingsRepository,
+}
+
 pub fn build_router(config: AppConfig, state: RadarState) -> Router {
     build_router_with_auth(config, state, None)
 }
@@ -46,7 +55,7 @@ pub fn build_router(config: AppConfig, state: RadarState) -> Router {
 fn build_router_with_auth(
     config: AppConfig,
     state: RadarState,
-    auth: Option<Arc<AuthServices>>,
+    auth: Option<AuthRuntime>,
 ) -> Router {
     let ctx = AppCtx {
         state,
@@ -72,7 +81,13 @@ fn build_router_with_auth(
         .layer(TraceLayer::new_for_http())
         .with_state(ctx);
     if let Some(auth) = auth {
-        router.merge(crate::http::auth::router(auth))
+        router
+            .merge(crate::http::auth::router(auth.routes))
+            .merge(crate::http::bootstrap::router(auth.requests.clone()))
+            .merge(crate::http::trading_settings::protected_router(
+                auth.trading_settings,
+                auth.requests,
+            ))
     } else {
         router
     }
@@ -98,7 +113,7 @@ pub async fn serve(config: AppConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn initialize_auth(config: &AppConfig) -> anyhow::Result<Option<Arc<AuthServices>>> {
+async fn initialize_auth(config: &AppConfig) -> anyhow::Result<Option<AuthRuntime>> {
     if config.auth_mode != AuthMode::Oidc {
         return Ok(None);
     }
@@ -115,9 +130,16 @@ async fn initialize_auth(config: &AppConfig) -> anyhow::Result<Option<Arc<AuthSe
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("OIDC authentication requires PostgreSQL"))?;
     let pool = sqlx::PgPool::connect(database_url).await?;
-    Ok(Some(Arc::new(AuthServices::new(
-        pool, redis, login, config,
-    ))))
+    Ok(Some(AuthRuntime {
+        routes: Arc::new(AuthServices::new(
+            pool.clone(),
+            redis.clone(),
+            login,
+            config,
+        )),
+        requests: Arc::new(RequestAuthServices::new(pool.clone(), redis, config)),
+        trading_settings: TradingSettingsRepository::new(pool),
+    }))
 }
 
 pub async fn initialize_state(config: &AppConfig) -> anyhow::Result<RadarState> {
