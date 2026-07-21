@@ -1,0 +1,604 @@
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+use alphapulse_okx_backend::{
+    config::AppEnvironment,
+    config::{AppConfig, AuthMode, ConfigError},
+    http::auth::AuthServices,
+    oidc::{
+        OidcAuthorization, OidcError, OidcFlowRecord, OidcFlowStore, OidcLoginService,
+        OidcProvider, RedisOidcFlowStore, VerifiedIdentity,
+    },
+    persistence::PersistenceLayer,
+};
+use async_trait::async_trait;
+use axum::{
+    body::Body,
+    http::{header, Request, StatusCode},
+    Router,
+};
+use chrono::Utc;
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+#[test]
+fn development_keeps_auth_opt_in() {
+    let config = AppConfig::default();
+    assert_eq!(config.auth_mode, AuthMode::Disabled);
+    assert_eq!(config.validate(), Ok(()));
+}
+
+#[test]
+fn production_refuses_to_start_without_complete_oidc_and_storage_config() {
+    let disabled = AppConfig::from_env_pairs([("ALPHAPULSE_ENV", "production")]);
+    assert_eq!(
+        disabled.validate(),
+        Err(ConfigError::ProductionRequiresOidc)
+    );
+
+    let missing_redis = production_pairs(&[("ALPHAPULSE_REDIS_URL", "")]);
+    assert_eq!(
+        missing_redis.validate(),
+        Err(ConfigError::Missing("ALPHAPULSE_REDIS_URL"))
+    );
+
+    let insecure = production_pairs(&[("ALPHAPULSE_PUBLIC_BASE_URL", "http://app.example.test")]);
+    assert_eq!(
+        insecure.validate(),
+        Err(ConfigError::InsecureUrl("ALPHAPULSE_PUBLIC_BASE_URL"))
+    );
+
+    let mismatch = production_pairs(&[(
+        "ALPHAPULSE_OIDC_CALLBACK_URL",
+        "https://callback.example.test/auth/callback",
+    )]);
+    assert_eq!(
+        mismatch.validate(),
+        Err(ConfigError::CallbackOriginMismatch)
+    );
+}
+
+#[test]
+fn production_accepts_provider_neutral_oidc_configuration() {
+    let config = production_pairs(&[]);
+    assert_eq!(config.auth_mode, AuthMode::Oidc);
+    assert_eq!(config.validate(), Ok(()));
+    assert_eq!(config.session_idle_timeout_ms, 24 * 60 * 60 * 1_000);
+    assert_eq!(
+        config.session_absolute_timeout_ms,
+        30 * 24 * 60 * 60 * 1_000
+    );
+}
+
+#[tokio::test]
+async fn oidc_flow_binds_state_nonce_pkce_and_pending_invitation_once() {
+    let provider = Arc::new(FakeProvider::default());
+    let store = Arc::new(MemoryFlowStore::default());
+    let service = OidcLoginService::new(provider.clone(), store, 10_000);
+
+    let redirect = service
+        .begin(Some("pending-invite-handle".to_string()), 1_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        redirect,
+        "https://identity.example.test/authorize?state=state-1"
+    );
+    assert!(matches!(
+        service.complete("code-1", "wrong-state", 1_001).await,
+        Err(OidcError::InvalidState)
+    ));
+
+    let (identity, pending_invite) = service.complete("code-1", "state-1", 1_001).await.unwrap();
+    assert_eq!(identity.subject, "subject-1");
+    assert_eq!(pending_invite.as_deref(), Some("pending-invite-handle"));
+    assert_eq!(
+        provider.exchange.lock().await.as_ref().unwrap(),
+        &(
+            "code-1".to_string(),
+            "verifier-1".to_string(),
+            "nonce-1".to_string()
+        )
+    );
+    assert!(matches!(
+        service.complete("code-1", "state-1", 1_002).await,
+        Err(OidcError::InvalidState)
+    ));
+}
+
+fn production_pairs(overrides: &[(&'static str, &'static str)]) -> AppConfig {
+    let mut pairs = vec![
+        ("ALPHAPULSE_ENV", "production"),
+        ("ALPHAPULSE_AUTH_MODE", "oidc"),
+        ("ALPHAPULSE_PUBLIC_BASE_URL", "https://app.example.test"),
+        ("ALPHAPULSE_OIDC_ISSUER", "https://identity.example.test"),
+        ("ALPHAPULSE_OIDC_CLIENT_ID", "client-id"),
+        ("ALPHAPULSE_OIDC_CLIENT_SECRET", "test-only-secret"),
+        (
+            "ALPHAPULSE_OIDC_CALLBACK_URL",
+            "https://app.example.test/auth/callback",
+        ),
+        (
+            "ALPHAPULSE_DATABASE_URL",
+            "postgres://user:pass@127.0.0.1/app",
+        ),
+        ("ALPHAPULSE_REDIS_URL", "redis://127.0.0.1:6379/0"),
+    ];
+    for (key, value) in overrides {
+        if let Some(pair) = pairs.iter_mut().find(|pair| pair.0 == *key) {
+            pair.1 = value;
+        } else {
+            pairs.push((key, value));
+        }
+    }
+    AppConfig::from_env_pairs(pairs)
+}
+
+struct FakeProvider {
+    exchange: Mutex<Option<(String, String, String)>>,
+    sequence: AtomicUsize,
+    state_prefix: String,
+    identity: VerifiedIdentity,
+}
+
+impl Default for FakeProvider {
+    fn default() -> Self {
+        Self::new("state", "subject-1", "owner@example.test")
+    }
+}
+
+impl FakeProvider {
+    fn new(state_prefix: &str, subject: &str, email: &str) -> Self {
+        Self {
+            exchange: Mutex::new(None),
+            sequence: AtomicUsize::new(0),
+            state_prefix: state_prefix.to_string(),
+            identity: VerifiedIdentity {
+                issuer: "https://identity.example.test".to_string(),
+                subject: subject.to_string(),
+                email: email.to_string(),
+                email_verified: true,
+                display_name: "Owner".to_string(),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl OidcProvider for FakeProvider {
+    fn authorization_request(&self) -> Result<OidcAuthorization, OidcError> {
+        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let state = format!("{}-{sequence}", self.state_prefix);
+        Ok(OidcAuthorization {
+            authorization_url: format!("https://identity.example.test/authorize?state={state}"),
+            state,
+            nonce: format!("nonce-{sequence}"),
+            pkce_verifier: format!("verifier-{sequence}"),
+        })
+    }
+
+    async fn exchange_code(
+        &self,
+        code: &str,
+        pkce_verifier: &str,
+        nonce: &str,
+    ) -> Result<VerifiedIdentity, OidcError> {
+        *self.exchange.lock().await = Some((
+            code.to_string(),
+            pkce_verifier.to_string(),
+            nonce.to_string(),
+        ));
+        Ok(self.identity.clone())
+    }
+}
+
+#[derive(Default)]
+struct MemoryFlowStore {
+    records: Mutex<HashMap<String, OidcFlowRecord>>,
+}
+
+#[async_trait]
+impl OidcFlowStore for MemoryFlowStore {
+    async fn put(&self, state: &str, record: &OidcFlowRecord) -> Result<(), OidcError> {
+        self.records
+            .lock()
+            .await
+            .insert(state.to_string(), record.clone());
+        Ok(())
+    }
+
+    async fn take(&self, state: &str, now_ms: i64) -> Result<OidcFlowRecord, OidcError> {
+        let record = self
+            .records
+            .lock()
+            .await
+            .remove(state)
+            .ok_or(OidcError::InvalidState)?;
+        if now_ms >= record.expires_at_ms {
+            return Err(OidcError::InvalidState);
+        }
+        Ok(record)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose PostgreSQL and Redis"]
+async fn invite_only_registration_is_one_time_atomic_and_collision_safe() {
+    let pool = migrated_pool().await;
+    reset_control_plane(&pool).await;
+    let redis = isolated_redis().await;
+    let config = AppConfig::from_env_pairs([
+        ("ALPHAPULSE_ENV", "production"),
+        ("ALPHAPULSE_SESSION_ABSOLUTE_DAYS", "7"),
+    ]);
+    assert_eq!(config.environment, AppEnvironment::Production);
+
+    let now_ms = Utc::now().timestamp_millis();
+    let expired_token = "expired-invitation-token";
+    let expired_id = insert_invitation(
+        &pool,
+        expired_token,
+        Some("expired@example.test"),
+        "pending",
+        now_ms - 20_000,
+        now_ms - 10_000,
+    )
+    .await;
+    let revoked_token = "revoked-invitation-token";
+    insert_invitation(
+        &pool,
+        revoked_token,
+        Some("revoked@example.test"),
+        "revoked",
+        now_ms - 1_000,
+        now_ms + 60_000,
+    )
+    .await;
+
+    let owner_provider = Arc::new(FakeProvider::new(
+        "owner-state",
+        "owner-subject",
+        "owner@example.test",
+    ));
+    let other_provider = Arc::new(FakeProvider::new(
+        "other-state",
+        "other-subject",
+        "owner@example.test",
+    ));
+    let owner_app = auth_app(&pool, &redis, owner_provider, &config);
+    let other_app = auth_app(&pool, &redis, other_provider, &config);
+
+    assert_eq!(
+        get(&owner_app, &format!("/invite/{expired_token}"), None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM invitations WHERE id = $1")
+            .bind(expired_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "expired"
+    );
+    assert_eq!(
+        get(&owner_app, &format!("/invite/{revoked_token}"), None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let invitation_token = "one-time-owner-invitation";
+    let invitation_id = insert_invitation(
+        &pool,
+        invitation_token,
+        Some("owner@example.test"),
+        "pending",
+        now_ms - 1_000,
+        now_ms + 60_000,
+    )
+    .await;
+    let (owner_state, owner_invite_cookie) =
+        begin_invited_login(&owner_app, invitation_token).await;
+    let (other_state, _) = begin_invited_login(&other_app, invitation_token).await;
+    assert!(owner_invite_cookie.starts_with("__Host-alphapulse_pending_invite="));
+
+    let owner_callback = get(
+        &owner_app,
+        &format!("/auth/callback?code=owner-code&state={owner_state}"),
+        None,
+    )
+    .await;
+    assert_eq!(owner_callback.status(), StatusCode::SEE_OTHER);
+    let session_cookie = response_cookie(&owner_callback, "__Host-alphapulse_session")
+        .expect("callback must set a production session cookie");
+    assert!(session_cookie.contains("; Secure"));
+    assert!(session_cookie.contains("; HttpOnly"));
+    assert!(session_cookie.contains("; SameSite=Lax"));
+    assert!(session_cookie.contains("; Path=/"));
+    assert!(session_cookie.contains("; Max-Age=604800"));
+    assert!(!session_cookie.contains("Domain="));
+    assert!(!session_cookie.contains(invitation_token));
+    let session_cookie_pair = session_cookie.split(';').next().unwrap();
+    let session_token = session_cookie_pair.split_once('=').unwrap().1;
+    let session_key = format!(
+        "ap:auth:session:{:x}",
+        Sha256::digest(session_token.as_bytes())
+    );
+    let mut redis_connection = redis.get_multiplexed_async_connection().await.unwrap();
+    assert!(redis::cmd("EXISTS")
+        .arg(&session_key)
+        .query_async::<_, bool>(&mut redis_connection)
+        .await
+        .unwrap());
+    let logout_response = post(&owner_app, "/api/auth/logout", Some(session_cookie_pair)).await;
+    assert_eq!(logout_response.status(), StatusCode::NO_CONTENT);
+    let cleared_session = response_cookie(&logout_response, "__Host-alphapulse_session")
+        .expect("logout must clear the session cookie");
+    assert!(cleared_session.contains("Max-Age=0"));
+    assert!(!redis::cmd("EXISTS")
+        .arg(&session_key)
+        .query_async::<_, bool>(&mut redis_connection)
+        .await
+        .unwrap());
+
+    let losing_callback = get(
+        &other_app,
+        &format!("/auth/callback?code=other-code&state={other_state}"),
+        None,
+    )
+    .await;
+    assert_eq!(losing_callback.status(), StatusCode::FORBIDDEN);
+
+    let provisioned: (i64, i64, i64, i64, String) = sqlx::query_as(
+        "SELECT \
+           (SELECT COUNT(*) FROM users), \
+           (SELECT COUNT(*) FROM identities), \
+           (SELECT COUNT(*) FROM workspaces), \
+           (SELECT COUNT(*) FROM memberships WHERE role = 'owner' AND status = 'active'), \
+           (SELECT status FROM invitations WHERE id = $1)",
+    )
+    .bind(invitation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(provisioned, (1, 1, 1, 1, "accepted".to_string()));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM workspace_subscriptions \
+             WHERE plan_code = 'beta' AND status = 'active'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
+
+    assert_eq!(
+        get(&owner_app, &format!("/invite/{invitation_token}"), None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get(
+            &owner_app,
+            &format!("/auth/callback?code=replay&state={owner_state}"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let collision_token = "identity-collision-invitation";
+    let collision_id = insert_invitation(
+        &pool,
+        collision_token,
+        None,
+        "pending",
+        now_ms - 1_000,
+        now_ms + 60_000,
+    )
+    .await;
+    let (collision_state, _) = begin_invited_login(&other_app, collision_token).await;
+    assert_eq!(
+        get(
+            &other_app,
+            &format!("/auth/callback?code=collision&state={collision_state}"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM invitations WHERE id = $1")
+            .bind(collision_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "pending"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let existing_login = get(&owner_app, "/auth/login", None).await;
+    assert_eq!(existing_login.status(), StatusCode::SEE_OTHER);
+    let existing_state = redirect_state(&existing_login);
+    assert_eq!(
+        get(
+            &owner_app,
+            &format!("/auth/callback?code=returning&state={existing_state}"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert!(sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT last_login_at_ms FROM identities WHERE subject = 'owner-subject'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+    .is_some());
+}
+
+fn auth_app(
+    pool: &sqlx::PgPool,
+    redis: &redis::Client,
+    provider: Arc<FakeProvider>,
+    config: &AppConfig,
+) -> Router {
+    let flow_store = Arc::new(RedisOidcFlowStore::new(redis.clone(), "ap:auth"));
+    let login = Arc::new(OidcLoginService::new(provider, flow_store, 600_000));
+    alphapulse_okx_backend::http::auth::router(Arc::new(AuthServices::new(
+        pool.clone(),
+        redis.clone(),
+        login,
+        config,
+    )))
+}
+
+async fn begin_invited_login(app: &Router, token: &str) -> (String, String) {
+    let invite_response = get(app, &format!("/invite/{token}"), None).await;
+    assert_eq!(invite_response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        invite_response.headers().get(header::LOCATION).unwrap(),
+        "/auth/login"
+    );
+    let cookie = response_cookie(&invite_response, "__Host-alphapulse_pending_invite")
+        .expect("invitation exchange must set an opaque pending cookie");
+    assert!(!cookie.contains(token));
+    let cookie_pair = cookie.split(';').next().unwrap().to_string();
+    let login_response = get(app, "/auth/login", Some(&cookie_pair)).await;
+    assert_eq!(login_response.status(), StatusCode::SEE_OTHER);
+    (redirect_state(&login_response), cookie)
+}
+
+fn redirect_state(response: &axum::response::Response) -> String {
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    url::Url::parse(location)
+        .unwrap()
+        .query_pairs()
+        .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+        .unwrap()
+}
+
+fn response_cookie(response: &axum::response::Response, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with(&format!("{name}=")))
+        .map(str::to_string)
+}
+
+async fn get(app: &Router, uri: &str, cookie: Option<&str>) -> axum::response::Response {
+    let mut request = Request::builder().method("GET").uri(uri);
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    app.clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn post(app: &Router, uri: &str, cookie: Option<&str>) -> axum::response::Response {
+    let mut request = Request::builder().method("POST").uri(uri);
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    app.clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn insert_invitation(
+    pool: &sqlx::PgPool,
+    token: &str,
+    email: Option<&str>,
+    status: &str,
+    created_at_ms: i64,
+    expires_at_ms: i64,
+) -> Uuid {
+    let invitation_id = Uuid::new_v4();
+    let digest = Sha256::digest(token.as_bytes()).to_vec();
+    sqlx::query(
+        "INSERT INTO invitations \
+         (id, token_hash, email, status, created_by, expires_at_ms, created_at_ms) \
+         VALUES ($1, $2, $3, $4, NULL, $5, $6)",
+    )
+    .bind(invitation_id)
+    .bind(digest)
+    .bind(email)
+    .bind(status)
+    .bind(expires_at_ms)
+    .bind(created_at_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+    invitation_id
+}
+
+async fn migrated_pool() -> sqlx::PgPool {
+    let database_url = std::env::var("ALPHAPULSE_TEST_DATABASE_URL").unwrap();
+    let config = AppConfig::from_env_pairs([
+        ("ALPHAPULSE_DATABASE_URL", database_url.as_str()),
+        ("ALPHAPULSE_REQUIRE_DATABASE", "true"),
+    ]);
+    PersistenceLayer::connect_required(&config)
+        .await
+        .unwrap()
+        .initialize()
+        .await
+        .unwrap();
+    sqlx::PgPool::connect(&database_url).await.unwrap()
+}
+
+async fn reset_control_plane(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "TRUNCATE audit_events, usage_events, subscription_overrides, workspace_subscriptions, \
+         data_requests, legal_acceptances, invitations, platform_roles, memberships, \
+         user_notification_preferences, user_preferences, identities, workspaces, users \
+         RESTART IDENTITY CASCADE",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn isolated_redis() -> redis::Client {
+    let raw_url = std::env::var("ALPHAPULSE_TEST_REDIS_URL").unwrap();
+    let mut url = url::Url::parse(&raw_url).unwrap();
+    url.set_path("/15");
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let _: () = redis::cmd("FLUSHDB")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    client
+}

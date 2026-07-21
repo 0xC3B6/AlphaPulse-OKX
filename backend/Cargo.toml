@@ -6,10 +6,12 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
 axum = { version = "0.7", features = ["ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 futures-util = "0.3"
+openidconnect = { version = "4", features = ["timing-resistant-secret-traits"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 redis = { version = "0.25", features = ["tokio-comp"] }
 rust_decimal = { version = "1", features = ["serde"] }
