@@ -14,6 +14,7 @@ pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id"
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiErrorCode {
+    InvalidRequest,
     AuthRequired,
     AccountSuspended,
     WorkspaceForbidden,
@@ -26,7 +27,8 @@ pub enum ApiErrorCode {
 }
 
 impl ApiErrorCode {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
+        Self::InvalidRequest,
         Self::AuthRequired,
         Self::AccountSuspended,
         Self::WorkspaceForbidden,
@@ -40,6 +42,7 @@ impl ApiErrorCode {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::InvalidRequest => "INVALID_REQUEST",
             Self::AuthRequired => "AUTH_REQUIRED",
             Self::AccountSuspended => "ACCOUNT_SUSPENDED",
             Self::WorkspaceForbidden => "WORKSPACE_FORBIDDEN",
@@ -54,6 +57,7 @@ impl ApiErrorCode {
 
     pub const fn message_key(self) -> &'static str {
         match self {
+            Self::InvalidRequest => "errors.invalidRequest",
             Self::AuthRequired => "errors.authRequired",
             Self::AccountSuspended => "errors.accountSuspended",
             Self::WorkspaceForbidden => "errors.workspaceForbidden",
@@ -68,6 +72,7 @@ impl ApiErrorCode {
 
     pub const fn status(self) -> StatusCode {
         match self {
+            Self::InvalidRequest => StatusCode::BAD_REQUEST,
             Self::AuthRequired => StatusCode::UNAUTHORIZED,
             Self::AccountSuspended
             | Self::WorkspaceForbidden
