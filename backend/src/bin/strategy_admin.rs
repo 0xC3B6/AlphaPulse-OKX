@@ -1,8 +1,29 @@
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use alphapulse_okx_backend::{
     config::AppConfig, persistence::PersistenceLayer, strategy_identity::StrategyIdentity,
 };
+use anyhow::Context;
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::{types::Json, PgPool};
+use uuid::Uuid;
+
+const LEGACY_USER_ID: &str = "00000000-0000-4000-8000-000000000001";
+const LEGACY_WORKSPACE_ID: &str = "00000000-0000-4000-8000-000000000002";
+const WORKSPACE_TABLES: &[&str] = &[
+    "trading_accounts",
+    "strategy_runs",
+    "order_intents",
+    "fills",
+    "positions",
+    "closed_trades",
+    "equity_snapshots",
+    "ledger_entries",
+    "event_log",
+    "app_state_snapshots",
+];
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -30,6 +51,16 @@ async fn main() -> anyhow::Result<()> {
                 backup_manifest.display()
             );
         }
+        Command::CreateBootstrapInvitation { expires_at_ms } => {
+            let pool = admin_pool(&config).await?;
+            let token = create_bootstrap_invitation(&pool, expires_at_ms).await?;
+            println!("{token}");
+        }
+        Command::WorkspaceManifest { output } => {
+            let pool = admin_pool(&config).await?;
+            export_workspace_manifest(&pool, &output).await?;
+            println!("workspace verification manifest: {}", output.display());
+        }
     }
     Ok(())
 }
@@ -37,6 +68,8 @@ async fn main() -> anyhow::Result<()> {
 enum Command {
     Backup { output: PathBuf },
     ResetRestoredV3 { backup_manifest: PathBuf },
+    CreateBootstrapInvitation { expires_at_ms: i64 },
+    WorkspaceManifest { output: PathBuf },
 }
 
 fn parse_command(mut args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
@@ -51,10 +84,163 @@ fn parse_command(mut args: impl Iterator<Item = String>) -> anyhow::Result<Comma
         ("reset-restored-v3", "--backup-manifest") => Ok(Command::ResetRestoredV3 {
             backup_manifest: PathBuf::from(value),
         }),
+        ("create-bootstrap-invitation", "--expires-at-ms") => {
+            Ok(Command::CreateBootstrapInvitation {
+                expires_at_ms: value.parse().context("invalid --expires-at-ms")?,
+            })
+        }
+        ("workspace-manifest", "--output") => Ok(Command::WorkspaceManifest {
+            output: PathBuf::from(value),
+        }),
         _ => anyhow::bail!(usage()),
     }
 }
 
 fn usage() -> &'static str {
-    "usage: strategy_admin backup --output <directory> | strategy_admin reset-restored-v3 --backup-manifest <manifest.json>"
+    "usage: strategy_admin backup --output <directory> | strategy_admin reset-restored-v3 --backup-manifest <manifest.json> | strategy_admin create-bootstrap-invitation --expires-at-ms <unix-ms> | strategy_admin workspace-manifest --output <manifest.json>"
+}
+
+async fn admin_pool(config: &AppConfig) -> anyhow::Result<PgPool> {
+    let database_url = config
+        .database_url
+        .as_deref()
+        .context("ALPHAPULSE_DATABASE_URL is required")?;
+    PgPool::connect(database_url)
+        .await
+        .context("failed to connect administration pool")
+}
+
+async fn create_bootstrap_invitation(pool: &PgPool, expires_at_ms: i64) -> anyhow::Result<String> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    anyhow::ensure!(
+        expires_at_ms > now_ms,
+        "bootstrap invitation must expire in the future"
+    );
+    let legacy_user_id = Uuid::parse_str(LEGACY_USER_ID)?;
+    let legacy_workspace_id = Uuid::parse_str(LEGACY_WORKSPACE_ID)?;
+    let owner = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT membership.user_id, users.status \
+         FROM memberships membership \
+         JOIN users ON users.id = membership.user_id \
+         WHERE membership.workspace_id = $1 AND membership.role = 'owner' \
+           AND membership.status = 'active'",
+    )
+    .bind(legacy_workspace_id)
+    .fetch_optional(pool)
+    .await?;
+    anyhow::ensure!(
+        owner == Some((legacy_user_id, "pending_claim".to_string())),
+        "Legacy Workspace is missing or already has a real owner; refusing bootstrap claim"
+    );
+
+    let mut transaction = pool.begin().await?;
+    sqlx::query(
+        "UPDATE invitations SET status = 'expired' \
+         WHERE claim_workspace_id = $1 AND grant_platform_admin = TRUE \
+           AND status = 'pending' AND expires_at_ms <= $2",
+    )
+    .bind(legacy_workspace_id)
+    .bind(now_ms)
+    .execute(&mut *transaction)
+    .await?;
+    let pending_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM invitations \
+         WHERE claim_workspace_id = $1 AND grant_platform_admin = TRUE AND status = 'pending')",
+    )
+    .bind(legacy_workspace_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+    anyhow::ensure!(
+        !pending_exists,
+        "an active bootstrap invitation already exists"
+    );
+
+    let token = format!("{}.{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let digest = Sha256::digest(token.as_bytes());
+    sqlx::query(
+        "INSERT INTO invitations \
+         (id, token_hash, status, created_by, expires_at_ms, created_at_ms, \
+          claim_workspace_id, grant_platform_admin) \
+         VALUES ($1, $2, 'pending', NULL, $3, $4, $5, TRUE)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(digest.as_slice())
+    .bind(expires_at_ms)
+    .bind(now_ms)
+    .bind(legacy_workspace_id)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(token)
+}
+
+#[derive(Serialize)]
+struct WorkspaceMigrationManifest {
+    format_version: u32,
+    legacy_workspace_id: String,
+    legacy_owner_status: Option<String>,
+    tables: BTreeMap<String, WorkspaceTableManifest>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceTableManifest {
+    row_count: i64,
+    unowned_rows: i64,
+    workspace_ids: Vec<String>,
+    content_sha256_without_workspace_id: String,
+}
+
+async fn export_workspace_manifest(pool: &PgPool, output: &PathBuf) -> anyhow::Result<()> {
+    let legacy_workspace_id = Uuid::parse_str(LEGACY_WORKSPACE_ID)?;
+    let legacy_owner_status = sqlx::query_scalar::<_, String>(
+        "SELECT users.status FROM memberships \
+         JOIN users ON users.id = memberships.user_id \
+         WHERE memberships.workspace_id = $1 AND memberships.role = 'owner' \
+           AND memberships.status = 'active'",
+    )
+    .bind(legacy_workspace_id)
+    .fetch_optional(pool)
+    .await?;
+    let mut tables = BTreeMap::new();
+    for table in WORKSPACE_TABLES {
+        let summary_statement =
+            format!("SELECT COUNT(*), COUNT(*) FILTER (WHERE workspace_id IS NULL) FROM {table}");
+        let (row_count, unowned_rows): (i64, i64) =
+            sqlx::query_as(&summary_statement).fetch_one(pool).await?;
+        let workspaces_statement = format!(
+            "SELECT workspace_id::TEXT FROM {table} WHERE workspace_id IS NOT NULL \
+             GROUP BY workspace_id ORDER BY workspace_id"
+        );
+        let workspace_ids = sqlx::query_scalar::<_, String>(&workspaces_statement)
+            .fetch_all(pool)
+            .await?;
+        let content_statement = format!(
+            "SELECT COALESCE(jsonb_agg(row_data ORDER BY row_data::TEXT), '[]'::JSONB) \
+             FROM (SELECT to_jsonb(source_row) - 'workspace_id' row_data FROM {table} source_row) rows"
+        );
+        let Json(content) = sqlx::query_scalar::<_, Json<Value>>(&content_statement)
+            .fetch_one(pool)
+            .await?;
+        let content_sha256_without_workspace_id =
+            format!("{:x}", Sha256::digest(content.to_string()));
+        tables.insert(
+            (*table).to_string(),
+            WorkspaceTableManifest {
+                row_count,
+                unowned_rows,
+                workspace_ids,
+                content_sha256_without_workspace_id,
+            },
+        );
+    }
+    let manifest = WorkspaceMigrationManifest {
+        format_version: 1,
+        legacy_workspace_id: legacy_workspace_id.to_string(),
+        legacy_owner_status,
+        tables,
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest)?;
+    std::fs::write(output, bytes)
+        .with_context(|| format!("failed to write {}", output.display()))?;
+    Ok(())
 }
