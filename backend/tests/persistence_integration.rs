@@ -13,6 +13,24 @@ use redis::AsyncCommands;
 
 #[tokio::test]
 #[ignore = "requires docker compose PostgreSQL and Redis"]
+async fn initialize_records_sqlx_migration_history() {
+    let config = test_config(true);
+    let database_url = config.database_url.clone().unwrap();
+    let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
+
+    persistence.initialize().await.unwrap();
+
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let applied_migrations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = TRUE")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(applied_migrations >= 1);
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose PostgreSQL and Redis"]
 async fn two_tenants_can_persist_the_same_strategy_run_without_key_collisions() {
     let database_url = std::env::var("ALPHAPULSE_TEST_DATABASE_URL").unwrap();
     let redis_url = std::env::var("ALPHAPULSE_TEST_REDIS_URL").unwrap();

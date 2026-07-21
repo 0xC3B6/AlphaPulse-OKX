@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use alphapulse_okx_backend::{
     config::AppConfig,
     paper::{PaperOrderRequest, PaperSide, PaperState},
-    persistence::{postgres_schema_statements, PersistenceHealthSnapshot, PersistenceStatus},
+    persistence::{PersistenceHealthSnapshot, PersistenceStatus},
 };
 
 #[test]
@@ -26,8 +26,8 @@ fn production_config_requires_database_and_reads_redis() {
 }
 
 #[test]
-fn schema_persists_strategy_identity_and_protective_levels() {
-    let schema = postgres_schema_statements().join("\n");
+fn baseline_migration_persists_strategy_identity_and_protective_levels() {
+    let schema = include_str!("../migrations/202607210001_baseline.sql");
     for required in [
         "strategy_build_id",
         "config_hash",
