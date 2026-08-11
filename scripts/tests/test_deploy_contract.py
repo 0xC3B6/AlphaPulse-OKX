@@ -17,8 +17,19 @@ class DeployContractTest(unittest.TestCase):
         self.assertIn("RESET_STRATEGY_STATE", workflow)
         self.assertIn("ALPHAPULSE_TEST_DATABASE_URL", workflow)
         self.assertIn("ALPHAPULSE_TEST_REDIS_URL", workflow)
-        self.assertIn("--test persistence_integration -- --ignored --test-threads=1", workflow)
-        self.assertIn("--test strategy_admin -- --ignored --test-threads=1", workflow)
+        for integration_test in (
+            "auth",
+            "authorization",
+            "control_plane_integration",
+            "persistence_integration",
+            "session_integration",
+            "strategy_admin",
+            "trading_settings_integration",
+            "workspace_migration_integration",
+            "workspace_runtime",
+        ):
+            self.assertIn(f"--test {integration_test}", workflow)
+        self.assertIn("-- --ignored --test-threads=1", workflow)
 
     def test_remote_installer_provisions_persistence_before_starting_app(self) -> None:
         installer = (ROOT / "deploy/install.sh").read_text()

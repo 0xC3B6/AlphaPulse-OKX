@@ -22,16 +22,19 @@ use crate::{
     },
     quality::{add_tag, classify_history},
     scoring::{score_symbol, ScoringInput},
-    state::{BackendEvent, RadarState},
     universe::{build_filtered_symbol_universe, MarketActivity, UniverseSymbol},
+    workspace_runtime::WorkspaceRuntimeRegistry,
 };
 
-pub async fn run_scanner(config: AppConfig, state: RadarState) -> anyhow::Result<()> {
+pub async fn run_scanner(
+    config: AppConfig,
+    runtimes: WorkspaceRuntimeRegistry,
+) -> anyhow::Result<()> {
     let rest = OkxRestClient::new();
     let (ticker_tx, mut ticker_rx) = mpsc::channel::<TickerEvent>(1024);
-    spawn_ticker_stream(config.fixed_watchlist.clone(), ticker_tx, state.clone());
+    spawn_ticker_stream(config.fixed_watchlist.clone(), ticker_tx, runtimes.clone());
 
-    if let Err(error) = scan_once(&config, &state, &rest).await {
+    if let Err(error) = scan_once(&config, &runtimes, &rest).await {
         tracing::warn!(?error, "initial OKX scan failed");
     }
 
@@ -41,12 +44,12 @@ pub async fn run_scanner(config: AppConfig, state: RadarState) -> anyhow::Result
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if let Err(error) = scan_once(&config, &state, &rest).await {
+                if let Err(error) = scan_once(&config, &runtimes, &rest).await {
                     tracing::warn!(?error, "OKX scan failed");
                 }
             }
             Some(event) = ticker_rx.recv() => {
-                let _ = state
+                runtimes
                     .update_symbol_price_from_websocket(
                         &event.inst_id,
                         event.last,
@@ -63,39 +66,27 @@ pub async fn run_scanner(config: AppConfig, state: RadarState) -> anyhow::Result
 fn spawn_ticker_stream(
     inst_ids: Vec<String>,
     sender: mpsc::Sender<TickerEvent>,
-    state: RadarState,
+    runtimes: WorkspaceRuntimeRegistry,
 ) {
     tokio::spawn(async move {
         loop {
-            let stream_inst_ids = state.ticker_sync_inst_ids(&inst_ids).await;
+            let stream_inst_ids = runtimes.ticker_sync_inst_ids(&inst_ids).await;
             if stream_inst_ids.is_empty() {
                 time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-            let mut events = state.subscribe();
             let mut refresh_interval = time::interval(Duration::from_secs(30));
             refresh_interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-            state.set_websocket_connected(false).await;
-            state.set_websocket_connected(true).await;
+            runtimes.set_websocket_connected(false).await;
+            runtimes.set_websocket_connected(true).await;
             let stream = ws::stream_tickers(stream_inst_ids.clone(), sender.clone());
             tokio::pin!(stream);
             let stream_result = loop {
                 tokio::select! {
                     result = &mut stream => break Some(result),
                     _ = refresh_interval.tick() => {
-                        if state.ticker_sync_inst_ids(&inst_ids).await != stream_inst_ids {
+                        if runtimes.ticker_sync_inst_ids(&inst_ids).await != stream_inst_ids {
                             break None;
-                        }
-                    }
-                    event = events.recv() => {
-                        match event {
-                            Ok(BackendEvent::PaperUpdated { .. }) => {
-                                if state.ticker_sync_inst_ids(&inst_ids).await != stream_inst_ids {
-                                    break None;
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(_) => break None,
                         }
                     }
                 }
@@ -108,7 +99,7 @@ fn spawn_ticker_stream(
                     "refreshing OKX ticker subscriptions"
                 ),
             }
-            state.set_websocket_connected(false).await;
+            runtimes.set_websocket_connected(false).await;
             time::sleep(Duration::from_secs(1)).await;
         }
     });
@@ -116,10 +107,10 @@ fn spawn_ticker_stream(
 
 async fn scan_once(
     config: &AppConfig,
-    state: &RadarState,
+    runtimes: &WorkspaceRuntimeRegistry,
     rest: &OkxRestClient,
 ) -> anyhow::Result<()> {
-    state.prepare_scan().await?;
+    runtimes.prepare_scan().await?;
     let tickers = rest.fetch_swap_tickers().await?;
     let instruments = rest.fetch_swap_instruments().await?;
     let ticker_map: Arc<HashMap<String, TickerRow>> = Arc::new(
@@ -129,7 +120,7 @@ async fn scan_once(
             .map(|ticker| (ticker.inst_id.clone(), ticker))
             .collect(),
     );
-    state
+    runtimes
         .try_update_latest_prices_from_rest(
             ticker_map
                 .values()
@@ -168,19 +159,16 @@ async fn scan_once(
     while let Some((inst_id, result)) = snapshots.next().await {
         match result {
             Ok(snapshot) => {
-                state.upsert_symbol(snapshot.clone()).await;
-                if let Err(error) = state
+                runtimes.upsert_symbol(snapshot.clone()).await;
+                runtimes
                     .run_auto_strategy_for_symbol(&snapshot, AutoStrategyConfig::default())
-                    .await
-                {
-                    tracing::debug!(%inst_id, ?error, "automatic strategy evaluation failed");
-                }
+                    .await;
             }
             Err(error) => tracing::debug!(%inst_id, ?error, "symbol scan failed"),
         }
     }
 
-    state.mark_scan(Utc::now().timestamp_millis()).await?;
+    runtimes.mark_scan(Utc::now().timestamp_millis()).await?;
     Ok(())
 }
 

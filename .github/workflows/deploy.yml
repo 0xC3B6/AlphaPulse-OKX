@@ -73,10 +73,19 @@ jobs:
           cargo test -p alphapulse_okx_backend
           cargo clippy -p alphapulse_okx_backend --all-targets --all-features -- -D warnings
 
-      - name: Test PostgreSQL and Redis recovery paths
+      - name: Test PostgreSQL and Redis recovery and workspace isolation paths
         run: |
-          cargo test -p alphapulse_okx_backend --test persistence_integration -- --ignored --test-threads=1
-          cargo test -p alphapulse_okx_backend --test strategy_admin -- --ignored --test-threads=1
+          cargo test -p alphapulse_okx_backend \
+            --test auth \
+            --test authorization \
+            --test control_plane_integration \
+            --test persistence_integration \
+            --test session_integration \
+            --test strategy_admin \
+            --test trading_settings_integration \
+            --test workspace_migration_integration \
+            --test workspace_runtime \
+            -- --ignored --test-threads=1
 
       - name: Build backend binaries
         run: cargo build --release --target x86_64-unknown-linux-musl --bins -p alphapulse_okx_backend

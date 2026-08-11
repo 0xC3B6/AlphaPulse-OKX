@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     extract::{
@@ -25,15 +25,15 @@ use crate::{
     macro_cycle,
     oidc::{DiscoveryOidcProvider, OidcLoginService, RedisOidcFlowStore},
     okx::rest::OkxRestClient,
-    paper::{PaperError, PaperOrderRequest, PaperState},
+    paper::{PaperError, PaperOrderRequest},
     persistence::PersistenceLayer,
-    risk_safety::AccountScope,
+    risk_safety::LEGACY_WORKSPACE_ID,
     runtime,
     state::{BackendEvent, PaperTransitionError, RadarState},
     strategy_identity::{StrategyIdentity, STRATEGY_VERSION_CODE},
-    strategy_runtime::{StrategyRuntime, StrategyRuntimeContainer},
     trading_settings::TradingSettingsRepository,
     valuation::CoinglassValuationClient,
+    workspace_runtime::WorkspaceRuntimeRegistry,
 };
 
 const SESSION_EXECUTION_GUARD_VARIANT_ID: &str = "session_execution_guard";
@@ -106,12 +106,12 @@ fn build_router_with_auth(
 
 pub async fn serve(config: AppConfig) -> anyhow::Result<()> {
     config.validate()?;
-    let state = initialize_state(&config).await?;
+    let (workspace_runtimes, state) = initialize_runtime_registry(&config).await?;
     let auth = initialize_auth(&config).await?;
     let scanner_config = config.clone();
-    let scanner_state = state.clone();
+    let scanner_runtimes = workspace_runtimes.clone();
     tokio::spawn(async move {
-        if let Err(error) = runtime::run_scanner(scanner_config, scanner_state).await {
+        if let Err(error) = runtime::run_scanner(scanner_config, scanner_runtimes).await {
             tracing::error!(?error, "scanner task exited");
         }
     });
@@ -154,67 +154,17 @@ async fn initialize_auth(config: &AppConfig) -> anyhow::Result<Option<AuthRuntim
 }
 
 pub async fn initialize_state(config: &AppConfig) -> anyhow::Result<RadarState> {
+    Ok(initialize_runtime_registry(config).await?.1)
+}
+
+pub async fn initialize_runtime_registry(
+    config: &AppConfig,
+) -> anyhow::Result<(WorkspaceRuntimeRegistry, RadarState)> {
     let persistence_layer = PersistenceLayer::connect_required(config).await?;
     persistence_layer.initialize().await?;
-    // The anonymous compatibility runtime remains bound only to migrated
-    // legacy data. Authenticated workspaces are loaded through their explicit
-    // server-derived scope as the workspace runtime registry is introduced.
-    let persistence = persistence_layer.for_workspace(AccountScope::legacy());
-    let identity = StrategyIdentity::restored_v3();
-    let active_config = AutoStrategyConfig::default();
-    let paper = match persistence.load_paper_state(&identity).await? {
-        Some(state) => {
-            anyhow::ensure!(
-                state.strategy_identity() == &identity,
-                "persisted paper checkpoint identity does not match restored v0.1.3"
-            );
-            persistence
-                .persist_recovery_point(&state, "service_start", Utc::now().timestamp_millis())
-                .await?;
-            state
-        }
-        None => {
-            let state = PaperState::fresh_restored_v3(identity.clone());
-            persistence
-                .persist_strategy_run_registration(
-                    &state,
-                    &state.snapshot(&BTreeMap::<String, f64>::new()),
-                    &active_config,
-                    Utc::now().timestamp_millis(),
-                )
-                .await?;
-            state
-        }
-    };
-    let equity_curves = persistence
-        .load_equity_curves(&identity, paper.run_id())
-        .await?;
-    let active = StrategyRuntime::new(paper, active_config, equity_curves)?;
-    let mut strategy_runs = StrategyRuntimeContainer::new(active)?;
-    for persisted in persistence.load_shadow_strategy_runs().await? {
-        persistence
-            .persist_recovery_point(
-                &persisted.state,
-                "service_start",
-                Utc::now().timestamp_millis(),
-            )
-            .await?;
-        let equity_curves = persistence
-            .load_equity_curves(
-                persisted.state.strategy_identity(),
-                persisted.state.run_id(),
-            )
-            .await?;
-        strategy_runs.register_shadow(StrategyRuntime::new(
-            persisted.state,
-            persisted.config,
-            equity_curves,
-        )?)?;
-    }
-    Ok(RadarState::with_persistence_and_strategy_runs(
-        persistence,
-        strategy_runs,
-    ))
+    let registry = WorkspaceRuntimeRegistry::new(persistence_layer);
+    let legacy_state = registry.get_or_load(LEGACY_WORKSPACE_ID).await?.state();
+    Ok((registry, legacy_state))
 }
 
 async fn health() -> &'static str {

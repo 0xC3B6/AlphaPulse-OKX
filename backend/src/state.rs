@@ -300,6 +300,37 @@ impl RadarState {
             .collect()
     }
 
+    /// Exposes the symbols which must remain subscribed while this private
+    /// workspace has open paper positions. The market feed itself is shared by
+    /// the workspace runtime registry.
+    pub async fn open_position_inst_ids(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .await
+            .strategy_runs
+            .open_position_inst_ids()
+    }
+
+    /// A runtime can be discarded only when restoring it cannot miss an open
+    /// position or a running shadow strategy. PostgreSQL remains durable.
+    pub async fn safe_to_evict(&self) -> bool {
+        let inner = self.inner.read().await;
+        inner.strategy_runs.open_position_inst_ids().is_empty()
+            && inner.strategy_runs.ordered_run_ids().len() == 1
+    }
+
+    /// Hydrates a newly loaded private runtime with public market lifecycle
+    /// metadata without issuing a private persistence checkpoint.
+    pub async fn synchronize_market_status(
+        &self,
+        last_scan_at_ms: Option<i64>,
+        websocket_connected: bool,
+    ) {
+        let mut inner = self.inner.write().await;
+        inner.last_scan_at_ms = last_scan_at_ms;
+        inner.websocket_connected = websocket_connected;
+    }
+
     pub async fn register_shadow_strategy(
         &self,
         identity: StrategyIdentity,
