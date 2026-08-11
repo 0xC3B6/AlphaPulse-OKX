@@ -579,6 +579,8 @@ git commit -m "feat: add authenticated frontend bootstrap"
 
 **Files:**
 
+- Create: `backend/migrations/202607210015_workspace_trading_settings.sql`
+- Create: `backend/src/trading_settings.rs`
 - Create: `backend/src/http/account.rs`
 - Modify: `backend/src/http/mod.rs`
 - Create: `backend/tests/account_api.rs`
@@ -587,6 +589,7 @@ git commit -m "feat: add authenticated frontend bootstrap"
 - Create: `frontend/src/settings/PreferencesPage.tsx`
 - Create: `frontend/src/settings/SessionsPage.tsx`
 - Create: `frontend/src/settings/DataRequestsPage.tsx`
+- Create: `frontend/src/settings/TradingSettingsPage.tsx`
 - Create: `frontend/src/settings/settings.test.tsx`
 - Modify: `frontend/src/ConsoleShell.tsx`
 - Modify: `frontend/src/i18n.ts`
@@ -594,11 +597,11 @@ git commit -m "feat: add authenticated frontend bootstrap"
 
 - [ ] **Step 1: Write backend and frontend tests first**
 
-Cover profile/preferences updates, server-wins locale after login, all currently supported locale values, revoke one/all other sessions, legal acceptance versioning, export/delete requests, notification opt-in remaining optional, and account-menu navigation.
+Cover profile/preferences updates, server-wins locale after login, all currently supported locale values, revoke one/all other sessions, legal acceptance versioning, export/delete requests, notification opt-in remaining optional, trading-setting defaults and validation, initial-balance history lock, and account-menu navigation.
 
 - [ ] **Step 2: Implement account APIs**
 
-Add capability-protected endpoints for preferences, sessions, legal acceptance, export, and deletion. Sensitive actions require a fresh-enough session or OIDC re-auth marker and always write audit events.
+Add capability-protected endpoints for preferences, sessions, legal acceptance, export, deletion, and workspace trading settings. Trading settings use `10,000 USDT / 10x / 5` for new workspaces, allow `1x～50x` leverage and `1～5` concurrent positions, remain independent from subscriptions, and write audit events. Existing trade history locks direct initial-balance edits; resetting the paper account is a separate explicit action. Sensitive actions require a fresh-enough session or OIDC re-auth marker and always write audit events.
 
 - [ ] **Step 3: Implement onboarding**
 

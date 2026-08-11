@@ -5,6 +5,8 @@ import type {
   DashboardSnapshot,
   PaperAccountSnapshot,
   PaperOrderRequest,
+  TradingSettingsChanges,
+  WorkspaceTradingSettings,
 } from "./types";
 import { connectWebSocketWithReconnect, type RealtimeConnection } from "./realtime";
 
@@ -96,6 +98,24 @@ export async function closePaperPosition(
   );
 }
 
+export async function fetchTradingSettings(): Promise<WorkspaceTradingSettings> {
+  return requestJson<WorkspaceTradingSettings>("/api/settings/trading");
+}
+
+export async function updateTradingSettings(
+  settings: TradingSettingsChanges,
+  csrfToken: string,
+): Promise<WorkspaceTradingSettings> {
+  return requestJson<WorkspaceTradingSettings>("/api/settings/trading", {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": csrfToken,
+    },
+    body: JSON.stringify(settings),
+  });
+}
+
 export function connectEvents(
   onEvent: (event: BackendEvent) => void,
   lifecycle: {
@@ -117,7 +137,10 @@ export function connectEvents(
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(resolveApiUrl(path), init);
+  const response = await fetch(resolveApiUrl(path), {
+    credentials: "same-origin",
+    ...init,
+  });
   if (!response.ok) {
     throw new Error(await readErrorMessage(response));
   }

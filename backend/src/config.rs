@@ -1,7 +1,43 @@
 use crate::quality::UniversePolicy;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppEnvironment {
+    Development,
+    Production,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    Disabled,
+    Oidc,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ConfigError {
+    #[error("production requires ALPHAPULSE_AUTH_MODE=oidc")]
+    ProductionRequiresOidc,
+    #[error("production authentication requires {0}")]
+    Missing(&'static str),
+    #[error("production authentication URL must use https: {0}")]
+    InsecureUrl(&'static str),
+    #[error("OIDC callback URL must share the public application origin")]
+    CallbackOriginMismatch,
+    #[error("invalid URL in {0}")]
+    InvalidUrl(&'static str),
+}
+
+#[derive(Clone)]
 pub struct AppConfig {
+    pub environment: AppEnvironment,
+    pub auth_mode: AuthMode,
+    pub public_base_url: Option<String>,
+    pub oidc_issuer: Option<String>,
+    pub oidc_client_id: Option<String>,
+    pub oidc_client_secret: Option<String>,
+    pub oidc_callback_url: Option<String>,
+    pub session_idle_timeout_ms: i64,
+    pub session_absolute_timeout_ms: i64,
+    pub beta_entitlement_days: i64,
     pub host: String,
     pub port: u16,
     pub coinglass_api_key: Option<String>,
@@ -27,6 +63,16 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            environment: AppEnvironment::Development,
+            auth_mode: AuthMode::Disabled,
+            public_base_url: None,
+            oidc_issuer: None,
+            oidc_client_id: None,
+            oidc_client_secret: None,
+            oidc_callback_url: None,
+            session_idle_timeout_ms: 24 * 60 * 60 * 1_000,
+            session_absolute_timeout_ms: 30 * 24 * 60 * 60 * 1_000,
+            beta_entitlement_days: 90,
             host: "127.0.0.1".to_string(),
             port: 8787,
             coinglass_api_key: None,
@@ -84,6 +130,43 @@ impl AppConfig {
         for (key, value) in pairs {
             let value = value.into();
             match key.as_ref() {
+                "ALPHAPULSE_ENV" if value.trim().eq_ignore_ascii_case("production") => {
+                    config.environment = AppEnvironment::Production;
+                }
+                "ALPHAPULSE_AUTH_MODE" if value.trim().eq_ignore_ascii_case("oidc") => {
+                    config.auth_mode = AuthMode::Oidc;
+                }
+                "ALPHAPULSE_PUBLIC_BASE_URL" => {
+                    config.public_base_url = non_empty(&value);
+                }
+                "ALPHAPULSE_OIDC_ISSUER" => {
+                    config.oidc_issuer = non_empty(&value);
+                }
+                "ALPHAPULSE_OIDC_CLIENT_ID" => {
+                    config.oidc_client_id = non_empty(&value);
+                }
+                "ALPHAPULSE_OIDC_CLIENT_SECRET" => {
+                    config.oidc_client_secret = non_empty(&value);
+                }
+                "ALPHAPULSE_OIDC_CALLBACK_URL" => {
+                    config.oidc_callback_url = non_empty(&value);
+                }
+                "ALPHAPULSE_SESSION_IDLE_SECS" => {
+                    if let Ok(seconds) = value.trim().parse::<i64>() {
+                        config.session_idle_timeout_ms = seconds.max(60).saturating_mul(1_000);
+                    }
+                }
+                "ALPHAPULSE_SESSION_ABSOLUTE_DAYS" => {
+                    if let Ok(days) = value.trim().parse::<i64>() {
+                        config.session_absolute_timeout_ms =
+                            days.max(1).saturating_mul(24 * 60 * 60 * 1_000);
+                    }
+                }
+                "ALPHAPULSE_BETA_ENTITLEMENT_DAYS" => {
+                    if let Ok(days) = value.trim().parse::<i64>() {
+                        config.beta_entitlement_days = days.clamp(1, 365);
+                    }
+                }
                 "COINGLASS_API_KEY" => {
                     let trimmed = value.trim();
                     if !trimmed.is_empty() {
@@ -136,6 +219,48 @@ impl AppConfig {
         config
     }
 
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.environment != AppEnvironment::Production {
+            return Ok(());
+        }
+        if self.auth_mode != AuthMode::Oidc {
+            return Err(ConfigError::ProductionRequiresOidc);
+        }
+        if self.database_url.is_none() {
+            return Err(ConfigError::Missing("ALPHAPULSE_DATABASE_URL"));
+        }
+        if self.redis_url.is_none() {
+            return Err(ConfigError::Missing("ALPHAPULSE_REDIS_URL"));
+        }
+        let public_base_url = required_url(
+            self.public_base_url.as_deref(),
+            "ALPHAPULSE_PUBLIC_BASE_URL",
+        )?;
+        let issuer = required_url(self.oidc_issuer.as_deref(), "ALPHAPULSE_OIDC_ISSUER")?;
+        require_value(self.oidc_client_id.as_deref(), "ALPHAPULSE_OIDC_CLIENT_ID")?;
+        require_value(
+            self.oidc_client_secret.as_deref(),
+            "ALPHAPULSE_OIDC_CLIENT_SECRET",
+        )?;
+        let callback = required_url(
+            self.oidc_callback_url.as_deref(),
+            "ALPHAPULSE_OIDC_CALLBACK_URL",
+        )?;
+        for (name, url) in [
+            ("ALPHAPULSE_PUBLIC_BASE_URL", &public_base_url),
+            ("ALPHAPULSE_OIDC_ISSUER", &issuer),
+            ("ALPHAPULSE_OIDC_CALLBACK_URL", &callback),
+        ] {
+            if url.scheme() != "https" {
+                return Err(ConfigError::InsecureUrl(name));
+            }
+        }
+        if public_base_url.origin() != callback.origin() {
+            return Err(ConfigError::CallbackOriginMismatch);
+        }
+        Ok(())
+    }
+
     pub fn universe_policy(&self) -> UniversePolicy {
         UniversePolicy {
             min_listing_age_days: self.min_listing_age_days,
@@ -144,4 +269,20 @@ impl AppConfig {
             thin_history_days: self.thin_history_days,
         }
     }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn require_value<'a>(value: Option<&'a str>, name: &'static str) -> Result<&'a str, ConfigError> {
+    value
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(ConfigError::Missing(name))
+}
+
+fn required_url(value: Option<&str>, name: &'static str) -> Result<url::Url, ConfigError> {
+    let value = require_value(value, name)?;
+    url::Url::parse(value).map_err(|_| ConfigError::InvalidUrl(name))
 }

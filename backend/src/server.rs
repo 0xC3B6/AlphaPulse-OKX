@@ -17,10 +17,13 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use crate::{
     auto_strategy::AutoStrategyConfig,
-    config::AppConfig,
+    config::{AppConfig, AuthMode},
     domain::{ChartSnapshot, Timeframe},
+    http::auth::AuthServices,
+    http::middleware::RequestAuthServices,
     indicators::{fvg::detect_fvgs, patterns::detect_patterns},
     macro_cycle,
+    oidc::{DiscoveryOidcProvider, OidcLoginService, RedisOidcFlowStore},
     okx::rest::OkxRestClient,
     paper::{PaperError, PaperOrderRequest, PaperState},
     persistence::PersistenceLayer,
@@ -28,6 +31,7 @@ use crate::{
     state::{BackendEvent, PaperTransitionError, RadarState},
     strategy_identity::{StrategyIdentity, STRATEGY_VERSION_CODE},
     strategy_runtime::{StrategyRuntime, StrategyRuntimeContainer},
+    trading_settings::TradingSettingsRepository,
     valuation::CoinglassValuationClient,
 };
 
@@ -42,7 +46,22 @@ struct AppCtx {
     macro_cache: Arc<Mutex<macro_cycle::BtcMacroSnapshotCache>>,
 }
 
+#[derive(Clone)]
+struct AuthRuntime {
+    routes: Arc<AuthServices>,
+    requests: Arc<RequestAuthServices>,
+    trading_settings: TradingSettingsRepository,
+}
+
 pub fn build_router(config: AppConfig, state: RadarState) -> Router {
+    build_router_with_auth(config, state, None)
+}
+
+fn build_router_with_auth(
+    config: AppConfig,
+    state: RadarState,
+    auth: Option<AuthRuntime>,
+) -> Router {
     let ctx = AppCtx {
         state,
         rest: OkxRestClient::new(),
@@ -51,7 +70,7 @@ pub fn build_router(config: AppConfig, state: RadarState) -> Router {
             Duration::from_secs(60),
         ))),
     };
-    Router::new()
+    let router = Router::new()
         .route("/api/health", get(health))
         .route("/api/snapshot", get(snapshot))
         .route("/api/macro/btc", get(btc_macro))
@@ -70,11 +89,24 @@ pub fn build_router(config: AppConfig, state: RadarState) -> Router {
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
-        .with_state(ctx)
+        .with_state(ctx);
+    if let Some(auth) = auth {
+        router
+            .merge(crate::http::auth::router(auth.routes))
+            .merge(crate::http::bootstrap::router(auth.requests.clone()))
+            .merge(crate::http::trading_settings::protected_router(
+                auth.trading_settings,
+                auth.requests,
+            ))
+    } else {
+        router
+    }
 }
 
 pub async fn serve(config: AppConfig) -> anyhow::Result<()> {
+    config.validate()?;
     let state = initialize_state(&config).await?;
+    let auth = initialize_auth(&config).await?;
     let scanner_config = config.clone();
     let scanner_state = state.clone();
     tokio::spawn(async move {
@@ -83,12 +115,41 @@ pub async fn serve(config: AppConfig) -> anyhow::Result<()> {
         }
     });
 
-    let app = build_router(config.clone(), state);
+    let app = build_router_with_auth(config.clone(), state, auth);
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("backend listening on http://{}", addr);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn initialize_auth(config: &AppConfig) -> anyhow::Result<Option<AuthRuntime>> {
+    if config.auth_mode != AuthMode::Oidc {
+        return Ok(None);
+    }
+    let provider = Arc::new(DiscoveryOidcProvider::discover(config).await?);
+    let redis_url = config
+        .redis_url
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("OIDC authentication requires Redis"))?;
+    let redis = redis::Client::open(redis_url)?;
+    let flow_store = Arc::new(RedisOidcFlowStore::new(redis.clone(), "ap:auth"));
+    let login = Arc::new(OidcLoginService::new(provider, flow_store, 10 * 60 * 1_000));
+    let database_url = config
+        .database_url
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("OIDC authentication requires PostgreSQL"))?;
+    let pool = sqlx::PgPool::connect(database_url).await?;
+    Ok(Some(AuthRuntime {
+        routes: Arc::new(AuthServices::new(
+            pool.clone(),
+            redis.clone(),
+            login,
+            config,
+        )),
+        requests: Arc::new(RequestAuthServices::new(pool.clone(), redis, config)),
+        trading_settings: TradingSettingsRepository::new(pool),
+    }))
 }
 
 pub async fn initialize_state(config: &AppConfig) -> anyhow::Result<RadarState> {

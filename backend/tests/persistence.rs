@@ -6,7 +6,7 @@ use alphapulse_okx_backend::{
         append_equity_candles, PaperEquityPoint, PaperOrderRequest, PaperSide, PaperState,
         EQUITY_BUCKET_SPECS,
     },
-    persistence::{postgres_schema_statements, PersistenceHealthSnapshot, PersistenceStatus},
+    persistence::{PersistenceHealthSnapshot, PersistenceStatus},
 };
 
 #[test]
@@ -29,8 +29,11 @@ fn production_config_requires_database_and_reads_redis() {
 }
 
 #[test]
-fn schema_persists_strategy_identity_and_protective_levels() {
-    let schema = postgres_schema_statements().join("\n");
+fn migration_chain_persists_strategy_identity_and_protective_levels() {
+    let schema = concat!(
+        include_str!("../migrations/202607210001_baseline.sql"),
+        include_str!("../migrations/202608110001_strategy_runtime_storage.sql"),
+    );
     for required in [
         "strategy_build_id",
         "config_hash",

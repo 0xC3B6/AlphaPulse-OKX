@@ -136,6 +136,20 @@ export interface PaperOrderRequest {
   leverage: number;
 }
 
+export interface WorkspaceTradingSettings {
+  workspace_id: string;
+  initial_balance: number;
+  default_leverage: number;
+  max_open_positions: number;
+  initial_balance_locked: boolean;
+  updated_at_ms: number;
+}
+
+export type TradingSettingsChanges = Pick<
+  WorkspaceTradingSettings,
+  "initial_balance" | "default_leverage" | "max_open_positions"
+>;
+
 export interface PaperAccountSnapshot {
   mode: "paper" | "shadow";
   initial_balance: number;

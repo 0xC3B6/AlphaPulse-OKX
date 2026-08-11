@@ -313,9 +313,7 @@ impl PersistenceLayer {
     }
 
     pub async fn initialize(&self) -> anyhow::Result<()> {
-        for statement in postgres_schema_statements() {
-            sqlx::query(statement).execute(&self.postgres).await?;
-        }
+        sqlx::migrate!("./migrations").run(&self.postgres).await?;
         Ok(())
     }
 

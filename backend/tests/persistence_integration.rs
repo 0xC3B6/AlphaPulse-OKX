@@ -15,6 +15,24 @@ use redis::AsyncCommands;
 
 #[tokio::test]
 #[ignore = "requires docker compose PostgreSQL and Redis"]
+async fn initialize_records_sqlx_migration_history() {
+    let config = test_config(true);
+    let database_url = config.database_url.clone().unwrap();
+    let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
+
+    persistence.initialize().await.unwrap();
+
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
+    let applied_migrations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = TRUE")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(applied_migrations >= 7);
+}
+
+#[tokio::test]
+#[ignore = "requires docker compose PostgreSQL and Redis"]
 async fn baseline_and_shadow_keep_independent_restart_checkpoints() {
     let config = test_config(false);
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();

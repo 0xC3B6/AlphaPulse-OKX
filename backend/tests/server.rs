@@ -43,6 +43,23 @@ async fn snapshot_route_returns_empty_symbol_list_initially() {
 }
 
 #[tokio::test]
+async fn auth_disabled_build_does_not_expose_bootstrap_without_middleware() {
+    let router = build_router(AppConfig::default(), RadarState::default());
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/bootstrap")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn strategy_run_routes_require_experiment_and_run_identity() {
     let state = RadarState::default();
     let shadow_config = AutoStrategyConfig {
