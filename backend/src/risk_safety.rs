@@ -1,62 +1,74 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::tenancy::WorkspaceId;
 
 pub const DEFAULT_TENANT_ID: &str = "default";
 pub const DEFAULT_ACCOUNT_ID: &str = "paper";
+pub const LEGACY_WORKSPACE_ID: WorkspaceId =
+    WorkspaceId::from_uuid(Uuid::from_u128(0x00000000000040008000000000000002));
 const MAX_PROCESSED_EVENT_IDS: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountScope {
-    pub tenant_id: String,
-    pub account_id: String,
+    pub workspace_id: WorkspaceId,
+    // These two storage keys only preserve compatibility with pre-workspace
+    // paper data. They are never selected from process configuration or sent
+    // to the browser; PostgreSQL RLS is keyed by `workspace_id`.
+    #[serde(skip)]
+    tenant_id: String,
+    #[serde(skip)]
+    account_id: String,
 }
 
 impl Default for AccountScope {
     fn default() -> Self {
-        Self {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
-            account_id: DEFAULT_ACCOUNT_ID.to_string(),
-        }
+        Self::legacy()
     }
 }
 
 impl AccountScope {
-    pub fn new(
-        tenant_id: impl Into<String>,
-        account_id: impl Into<String>,
-    ) -> Result<Self, AccountScopeError> {
-        let scope = Self {
-            tenant_id: tenant_id.into(),
-            account_id: account_id.into(),
-        };
-        validate_scope_segment("tenant_id", &scope.tenant_id)?;
-        validate_scope_segment("account_id", &scope.account_id)?;
-        Ok(scope)
+    pub fn legacy() -> Self {
+        Self {
+            workspace_id: LEGACY_WORKSPACE_ID,
+            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            account_id: DEFAULT_ACCOUNT_ID.to_string(),
+        }
+    }
+
+    pub fn for_workspace(workspace_id: WorkspaceId) -> Self {
+        Self {
+            workspace_id,
+            // New workspace data still uses the legacy columns while the
+            // historical schema is being retired. The values are deterministic
+            // from the typed workspace scope and cannot be configured per
+            // process.
+            tenant_id: workspace_id.to_string(),
+            account_id: DEFAULT_ACCOUNT_ID.to_string(),
+        }
+    }
+
+    pub const fn workspace_id(&self) -> WorkspaceId {
+        self.workspace_id
+    }
+
+    pub fn storage_tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    pub fn storage_account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        self.workspace_id == LEGACY_WORKSPACE_ID
     }
 
     pub fn redis_key(&self, suffix: &str) -> String {
-        format!(
-            "alphapulse:{}:{}:{}",
-            self.tenant_id, self.account_id, suffix
-        )
+        format!("alphapulse:workspace:{}:{}", self.workspace_id, suffix)
     }
-}
-
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum AccountScopeError {
-    #[error("{0} must contain only ASCII letters, digits, '-' or '_'")]
-    InvalidSegment(&'static str),
-}
-
-fn validate_scope_segment(name: &'static str, value: &str) -> Result<(), AccountScopeError> {
-    let valid = !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    valid
-        .then_some(())
-        .ok_or(AccountScopeError::InvalidSegment(name))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

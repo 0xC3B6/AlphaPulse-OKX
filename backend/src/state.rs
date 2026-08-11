@@ -20,8 +20,8 @@ use crate::{
         SCALPING_OPTIMIZATION_SOURCE,
     },
     persistence::{
-        PersistedOrderIntent, PersistedTransition, PersistenceHealthSnapshot, PersistenceLayer,
-        PersistenceStatus,
+        PersistedOrderIntent, PersistedTransition, PersistenceHealthSnapshot, PersistenceStatus,
+        WorkspacePersistence,
     },
     risk_safety::{
         AccountEvent, AccountEventEnvelope, AccountEventResult, AccountRiskSnapshot,
@@ -74,7 +74,7 @@ impl PaperTransitionError {
 pub struct RadarState {
     inner: Arc<RwLock<RadarStateInner>>,
     events: broadcast::Sender<BackendEvent>,
-    persistence: Option<PersistenceLayer>,
+    persistence: Option<WorkspacePersistence>,
     // Tokio's mutex is FIFO. Holding it through mutation, PostgreSQL commit and
     // in-memory publication makes this the single per-account event queue.
     account_event_queue: Arc<Mutex<()>>,
@@ -208,12 +208,12 @@ impl Default for RadarState {
 }
 
 impl RadarState {
-    pub fn with_persistence(persistence: PersistenceLayer, paper: PaperState) -> Self {
+    pub fn with_persistence(persistence: WorkspacePersistence, paper: PaperState) -> Self {
         Self::new(Some(persistence), paper, PaperEquityCurves::new())
     }
 
     pub fn with_persistence_and_equity_curves(
-        persistence: PersistenceLayer,
+        persistence: WorkspacePersistence,
         paper: PaperState,
         equity_curves: PaperEquityCurves,
     ) -> Self {
@@ -221,14 +221,14 @@ impl RadarState {
     }
 
     pub fn with_persistence_and_strategy_runs(
-        persistence: PersistenceLayer,
+        persistence: WorkspacePersistence,
         strategy_runs: StrategyRuntimeContainer,
     ) -> Self {
         Self::new_with_strategy_runs(Some(persistence), strategy_runs)
     }
 
     fn new(
-        persistence: Option<PersistenceLayer>,
+        persistence: Option<WorkspacePersistence>,
         paper: PaperState,
         equity_curves: PaperEquityCurves,
     ) -> Self {
@@ -241,7 +241,7 @@ impl RadarState {
     }
 
     fn new_with_strategy_runs(
-        persistence: Option<PersistenceLayer>,
+        persistence: Option<WorkspacePersistence>,
         strategy_runs: StrategyRuntimeContainer,
     ) -> Self {
         let (events, _) = broadcast::channel(256);

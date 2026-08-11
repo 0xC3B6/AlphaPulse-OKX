@@ -15,8 +15,6 @@ fn production_config_requires_database_and_reads_redis() {
         ("ALPHAPULSE_DATABASE_URL", "postgres://u:p@127.0.0.1/db"),
         ("ALPHAPULSE_REDIS_URL", "redis://127.0.0.1:6379/"),
         ("ALPHAPULSE_REQUIRE_DATABASE", "true"),
-        ("ALPHAPULSE_TENANT_ID", "tenant-a"),
-        ("ALPHAPULSE_ACCOUNT_ID", "paper-a"),
     ]);
     assert_eq!(
         config.database_url.as_deref(),
@@ -24,15 +22,19 @@ fn production_config_requires_database_and_reads_redis() {
     );
     assert_eq!(config.redis_url.as_deref(), Some("redis://127.0.0.1:6379/"));
     assert!(config.require_database);
-    assert_eq!(config.tenant_id, "tenant-a");
-    assert_eq!(config.account_id, "paper-a");
 }
 
 #[test]
 fn migration_chain_persists_strategy_identity_and_protective_levels() {
     let schema = concat!(
         include_str!("../migrations/202607210001_baseline.sql"),
+        include_str!("../migrations/202607210002_control_plane.sql"),
+        include_str!("../migrations/202607210003_workspace_scope_expand.sql"),
+        include_str!("../migrations/202607210004_auth_identity_guards.sql"),
+        include_str!("../migrations/202607210015_workspace_trading_settings.sql"),
         include_str!("../migrations/202608110001_strategy_runtime_storage.sql"),
+        include_str!("../migrations/202608110002_invitation_code_access.sql"),
+        include_str!("../migrations/202608110003_workspace_private_persistence.sql"),
     );
     for required in [
         "strategy_build_id",
@@ -63,11 +65,17 @@ fn migration_chain_persists_strategy_identity_and_protective_levels() {
         "account_id",
         "equity_snapshots",
         "equity_candles",
-        "event_log",
-        "app_state_snapshots",
+        "domain_event_log",
+        "workspace_recovery_snapshots",
         "account_state_current",
         "account_state_current_scope_run_idx",
         "account_state_backups",
+        "workspace_id",
+        "domain_event_log",
+        "workspace_recovery_snapshots",
+        "FORCE ROW LEVEL SECURITY",
+        "workspace_private_isolation",
+        "current_setting('app.workspace_id', true)::UUID",
     ] {
         assert!(schema.contains(required), "missing {required}");
     }

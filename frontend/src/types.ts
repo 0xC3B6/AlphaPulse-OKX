@@ -109,7 +109,7 @@ export interface DashboardSnapshot {
 }
 
 export interface AccountRiskSnapshot {
-  scope: { tenant_id: string; account_id: string };
+  scope: { workspace_id: string };
   mode: "normal" | "close_only" | "reconciling";
   reasons: string[];
   websocket_connected: boolean;

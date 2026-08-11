@@ -225,16 +225,22 @@ fn partial_fill_immediately_protects_filled_quantity() {
 }
 
 #[test]
-fn redis_keys_are_isolated_by_tenant_and_account() {
-    let left = AccountScope::new("tenant-a", "paper-1").unwrap();
-    let right = AccountScope::new("tenant-b", "paper-1").unwrap();
+fn redis_keys_are_isolated_by_workspace() {
+    use alphapulse_okx_backend::tenancy::WorkspaceId;
+    use std::str::FromStr;
+
+    let left = AccountScope::for_workspace(
+        WorkspaceId::from_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+    );
+    let right = AccountScope::for_workspace(
+        WorkspaceId::from_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap(),
+    );
     assert_eq!(
         left.redis_key("dashboard:snapshot"),
-        "alphapulse:tenant-a:paper-1:dashboard:snapshot"
+        "alphapulse:workspace:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:dashboard:snapshot"
     );
     assert_ne!(
         left.redis_key("dashboard:snapshot"),
         right.redis_key("dashboard:snapshot")
     );
-    assert!(AccountScope::new("tenant:a", "paper-1").is_err());
 }

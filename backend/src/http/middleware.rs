@@ -152,14 +152,28 @@ impl RequestAuthServices {
             .await
             .map_err(|_| upstream_error(request_id))?;
         let max_active_strategies = if membership_role.is_some() {
+            let mut transaction = self
+                .pool
+                .begin()
+                .await
+                .map_err(|_| upstream_error(request_id))?;
+            sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+                .bind(workspace_id.to_string())
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| upstream_error(request_id))?;
             let used = sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM strategy_runs \
                  WHERE workspace_id = $1 AND status = 'running'",
             )
             .bind(workspace_id.as_uuid())
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *transaction)
             .await
             .map_err(|_| upstream_error(request_id))?;
+            transaction
+                .commit()
+                .await
+                .map_err(|_| upstream_error(request_id))?;
             entitlements
                 .values
                 .get("max_active_strategies")

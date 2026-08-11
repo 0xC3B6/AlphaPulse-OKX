@@ -42,13 +42,25 @@ const STRATEGY_TABLES: &[&str] = &[
     "account_state_current",
     "account_state_backups",
     "equity_snapshots",
-    "event_log",
-    "app_state_snapshots",
+    "domain_event_log",
+    "workspace_recovery_snapshots",
 ];
 const OBSERVABILITY_TABLES: &[&str] = &["strategy_candidate_events", "position_context_events"];
 
 #[derive(Clone)]
 pub struct PersistenceLayer {
+    postgres: PgPool,
+    redis: Option<redis::Client>,
+    redis_ttl_secs: u64,
+}
+
+/// A repository bound to one server-derived workspace context.
+///
+/// The shared `PersistenceLayer` deliberately carries no private ownership
+/// state. Callers must explicitly derive this repository from an authorized
+/// workspace before touching paper-trading data.
+#[derive(Clone)]
+pub struct WorkspacePersistence {
     postgres: PgPool,
     redis: Option<redis::Client>,
     redis_ttl_secs: u64,
@@ -302,25 +314,93 @@ impl PersistenceLayer {
             .map(redis::Client::open)
             .transpose()
             .context("invalid Redis URL")?;
-        let scope = AccountScope::new(&config.tenant_id, &config.account_id)
-            .context("invalid tenant/account scope")?;
         Ok(Self {
             postgres,
             redis,
             redis_ttl_secs: config.redis_ttl_secs,
-            scope,
         })
     }
 
     pub async fn initialize(&self) -> anyhow::Result<()> {
         sqlx::migrate!("./migrations").run(&self.postgres).await?;
+        self.ensure_legacy_workspace().await?;
         Ok(())
+    }
+
+    async fn ensure_legacy_workspace(&self) -> anyhow::Result<()> {
+        let legacy_scope = AccountScope::legacy();
+        let legacy_user_id = uuid::Uuid::from_u128(0x00000000000040008000000000000001);
+        let mut transaction = self.postgres.begin().await?;
+        sqlx::query(
+            "INSERT INTO users (id, status, display_name, default_locale, created_at_ms, updated_at_ms) \
+             VALUES ($1, 'pending_claim', 'Legacy Owner', 'zh', 0, 0) \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(legacy_user_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO workspaces (id, kind, status, name, created_at_ms, updated_at_ms) \
+             VALUES ($1, 'personal', 'active', 'Legacy Workspace', 0, 0) \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(legacy_scope.workspace_id().as_uuid())
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO memberships (workspace_id, user_id, role, status, created_at_ms, updated_at_ms) \
+             SELECT $1, $2, 'owner', 'active', 0, 0 \
+             WHERE NOT EXISTS (SELECT 1 FROM memberships \
+                               WHERE workspace_id = $1 AND role = 'owner' AND status = 'active') \
+             ON CONFLICT (workspace_id, user_id) DO NOTHING",
+        )
+        .bind(legacy_scope.workspace_id().as_uuid())
+        .bind(legacy_user_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO user_preferences (user_id, locale, updated_at_ms) \
+             VALUES ($1, 'zh', 0) ON CONFLICT (user_id) DO NOTHING",
+        )
+        .bind(legacy_user_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "INSERT INTO user_notification_preferences (user_id, updated_at_ms) \
+             VALUES ($1, 0) ON CONFLICT (user_id) DO NOTHING",
+        )
+        .bind(legacy_user_id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub fn for_workspace(&self, scope: AccountScope) -> WorkspacePersistence {
+        WorkspacePersistence {
+            postgres: self.postgres.clone(),
+            redis: self.redis.clone(),
+            redis_ttl_secs: self.redis_ttl_secs,
+            scope,
+        }
+    }
+}
+
+impl WorkspacePersistence {
+    async fn begin_workspace_transaction(&self) -> anyhow::Result<Transaction<'_, Postgres>> {
+        let mut transaction = self.postgres.begin().await?;
+        sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+            .bind(self.scope.workspace_id().to_string())
+            .execute(&mut *transaction)
+            .await?;
+        Ok(transaction)
     }
 
     pub async fn load_paper_state(
         &self,
         identity: &StrategyIdentity,
     ) -> anyhow::Result<Option<PaperState>> {
+        let mut transaction = self.begin_workspace_transaction().await?;
         let current = sqlx::query_as::<_, (Json<serde_json::Value>,)>(
             "SELECT payload_json FROM account_state_current \
              WHERE version_code = $1 AND strategy_build_id = $2 AND config_hash = $3 \
@@ -330,21 +410,23 @@ impl PersistenceLayer {
         .bind(&identity.version_code)
         .bind(&identity.strategy_build_id)
         .bind(&identity.config_hash)
-        .bind(&self.scope.tenant_id)
-        .bind(&self.scope.account_id)
-        .fetch_optional(&self.postgres)
+        .bind(self.scope.storage_tenant_id())
+        .bind(self.scope.storage_account_id())
+        .fetch_optional(&mut *transaction)
         .await?;
         if let Some((payload,)) = current {
-            return serde_json::from_value(payload.0)
+            let state = serde_json::from_value(payload.0)
                 .context("failed to decode current paper state")
-                .map(Some);
+                .map(Some)?;
+            transaction.commit().await?;
+            return Ok(state);
         }
 
         // Temporary phase-one migration fallback. New writes never append to
-        // app_state_snapshots; this read path can be removed after production
+        // workspace_recovery_snapshots; this read path can be removed after production
         // verification confirms account_state_current is populated.
         let row = sqlx::query_as::<_, (Json<serde_json::Value>,)>(
-            "SELECT payload_json FROM app_state_snapshots \
+            "SELECT payload_json FROM workspace_recovery_snapshots \
              WHERE version_code = $1 AND strategy_build_id = $2 AND config_hash = $3 \
                AND tenant_id = $4 AND account_id = $5 \
              ORDER BY id DESC LIMIT 1",
@@ -352,14 +434,17 @@ impl PersistenceLayer {
         .bind(&identity.version_code)
         .bind(&identity.strategy_build_id)
         .bind(&identity.config_hash)
-        .bind(&self.scope.tenant_id)
-        .bind(&self.scope.account_id)
-        .fetch_optional(&self.postgres)
+        .bind(self.scope.storage_tenant_id())
+        .bind(self.scope.storage_account_id())
+        .fetch_optional(&mut *transaction)
         .await?;
-        row.map(|(payload,)| {
-            serde_json::from_value(payload.0).context("failed to decode persisted paper state")
-        })
-        .transpose()
+        let state = row
+            .map(|(payload,)| {
+                serde_json::from_value(payload.0).context("failed to decode persisted paper state")
+            })
+            .transpose()?;
+        transaction.commit().await?;
+        Ok(state)
     }
 
     pub async fn load_paper_state_for_run(
@@ -368,26 +453,31 @@ impl PersistenceLayer {
         run_id: &str,
     ) -> anyhow::Result<Option<PaperState>> {
         let database_run_id = self.database_run_id(run_id);
+        let mut transaction = self.begin_workspace_transaction().await?;
         let row = sqlx::query_as::<_, (Json<serde_json::Value>,)>(
             "SELECT payload_json FROM account_state_current \
              WHERE tenant_id = $1 AND account_id = $2 AND run_id = $3 \
                AND version_code = $4 AND strategy_build_id = $5 AND config_hash = $6",
         )
-        .bind(&self.scope.tenant_id)
-        .bind(&self.scope.account_id)
+        .bind(self.scope.storage_tenant_id())
+        .bind(self.scope.storage_account_id())
         .bind(database_run_id)
         .bind(&identity.version_code)
         .bind(&identity.strategy_build_id)
         .bind(&identity.config_hash)
-        .fetch_optional(&self.postgres)
+        .fetch_optional(&mut *transaction)
         .await?;
-        row.map(|(payload,)| {
-            serde_json::from_value(payload.0).context("failed to decode strategy run state")
-        })
-        .transpose()
+        let state = row
+            .map(|(payload,)| {
+                serde_json::from_value(payload.0).context("failed to decode strategy run state")
+            })
+            .transpose()?;
+        transaction.commit().await?;
+        Ok(state)
     }
 
     pub async fn load_shadow_strategy_runs(&self) -> anyhow::Result<Vec<PersistedStrategyRun>> {
+        let mut transaction = self.begin_workspace_transaction().await?;
         let rows = sqlx::query_as::<_, (String, Json<serde_json::Value>, Json<serde_json::Value>)>(
             "SELECT runs.run_id, current.payload_json, runs.config_snapshot \
              FROM strategy_runs runs \
@@ -396,12 +486,13 @@ impl PersistenceLayer {
                AND runs.mode = 'shadow' AND runs.status = 'running' \
              ORDER BY runs.start_time_ms, runs.run_id",
         )
-        .bind(&self.scope.tenant_id)
-        .bind(&self.scope.account_id)
-        .fetch_all(&self.postgres)
+        .bind(self.scope.storage_tenant_id())
+        .bind(self.scope.storage_account_id())
+        .fetch_all(&mut *transaction)
         .await?;
 
-        rows.into_iter()
+        let runs = rows
+            .into_iter()
             .map(|(database_run_id, payload, config_snapshot)| {
                 let state: PaperState = serde_json::from_value(payload.0)
                     .context("failed to decode persisted shadow strategy state")?;
@@ -420,7 +511,9 @@ impl PersistenceLayer {
                 )?;
                 Ok(PersistedStrategyRun { state, config })
             })
-            .collect()
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        transaction.commit().await?;
+        Ok(runs)
     }
 
     pub async fn load_equity_curves(
@@ -429,13 +522,23 @@ impl PersistenceLayer {
         run_id: &str,
     ) -> anyhow::Result<PaperEquityCurves> {
         let database_run_id = self.database_run_id(run_id);
+        let mut transaction = self.begin_workspace_transaction().await?;
         // Idempotent phase-one migration: preserve every legacy bucket even if
         // the new writer has already created a current bucket.
-        self.migrate_legacy_equity_curves(identity, run_id).await?;
-        self.select_equity_curves(&database_run_id).await
+        self.migrate_legacy_equity_curves(&mut transaction, identity, run_id)
+            .await?;
+        let curves = self
+            .select_equity_curves(&mut transaction, &database_run_id)
+            .await?;
+        transaction.commit().await?;
+        Ok(curves)
     }
 
-    async fn select_equity_curves(&self, run_id: &str) -> anyhow::Result<PaperEquityCurves> {
+    async fn select_equity_curves(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        run_id: &str,
+    ) -> anyhow::Result<PaperEquityCurves> {
         let rows = sqlx::query_as::<_, (String, i64, i64, f64, f64, f64, f64, f64, f64, i64)>(
             "SELECT range_key, bucket_start_ms, bucket_size_ms, \
                     open_equity::DOUBLE PRECISION, high_equity::DOUBLE PRECISION, \
@@ -446,10 +549,10 @@ impl PersistenceLayer {
              WHERE tenant_id = $1 AND account_id = $2 AND run_id = $3 \
              ORDER BY range_key, bucket_start_ms",
         )
-        .bind(&self.scope.tenant_id)
-        .bind(&self.scope.account_id)
+        .bind(self.scope.storage_tenant_id())
+        .bind(self.scope.storage_account_id())
         .bind(run_id)
-        .fetch_all(&self.postgres)
+        .fetch_all(&mut **transaction)
         .await?;
         let mut curves = PaperEquityCurves::new();
         for (
@@ -483,13 +586,14 @@ impl PersistenceLayer {
 
     async fn migrate_legacy_equity_curves(
         &self,
+        transaction: &mut Transaction<'_, Postgres>,
         identity: &StrategyIdentity,
         run_id: &str,
     ) -> anyhow::Result<()> {
         let database_run_id = self.database_run_id(run_id);
         let mut compatible_run_ids = vec![database_run_id.clone()];
-        if self.scope.tenant_id == DEFAULT_TENANT_ID
-            && self.scope.account_id == DEFAULT_ACCOUNT_ID
+        if self.scope.storage_tenant_id() == DEFAULT_TENANT_ID
+            && self.scope.storage_account_id() == DEFAULT_ACCOUNT_ID
             && database_run_id != run_id
         {
             compatible_run_ids.push(run_id.to_string());
@@ -542,11 +646,11 @@ impl PersistenceLayer {
             .bind(&compatible_run_ids)
             .bind(&database_run_id)
             .bind(spec.bucket_size_ms)
-            .bind(&self.scope.tenant_id)
-            .bind(&self.scope.account_id)
+            .bind(self.scope.storage_tenant_id())
+            .bind(self.scope.storage_account_id())
             .bind(spec.range)
             .bind(cutoff_ms)
-            .execute(&self.postgres)
+            .execute(&mut **transaction)
             .await?;
         }
         Ok(())
@@ -564,7 +668,7 @@ impl PersistenceLayer {
             .map(|intent| intent.run_id.as_str())
             .unwrap_or_else(|| transition.state.run_id());
         let database_run_id = self.database_run_id(run_id);
-        let mut transaction = self.postgres.begin().await?;
+        let mut transaction = self.begin_workspace_transaction().await?;
         let account_version =
             lock_account_row(&mut transaction, &self.scope, transition.committed_at_ms).await?;
         if let Some(intent) = &transition.intent {
@@ -597,7 +701,7 @@ impl PersistenceLayer {
 
     pub async fn persist_rejection(&self, intent: &PersistedOrderIntent) -> anyhow::Result<()> {
         let database_run_id = self.database_run_id(&intent.run_id);
-        let mut transaction = self.postgres.begin().await?;
+        let mut transaction = self.begin_workspace_transaction().await?;
         let account_version =
             lock_account_row(&mut transaction, &self.scope, intent.created_at_ms).await?;
         insert_identity_and_run(
@@ -617,12 +721,12 @@ impl PersistenceLayer {
         )
         .await?;
         sqlx::query(
-            "INSERT INTO event_log \
+            "INSERT INTO domain_event_log \
              (tenant_id, account_id, account_version, event_type, run_id, version_code, strategy_build_id, aggregate_type, aggregate_id, payload_json, created_at_ms) \
              VALUES ($1, $2, $3, 'order_rejected', $4, $5, $6, 'order_intent', $7, $8, $9)",
         )
-        .bind(&self.scope.tenant_id)
-        .bind(&self.scope.account_id)
+        .bind(self.scope.storage_tenant_id())
+        .bind(self.scope.storage_account_id())
         .bind(account_version + 1)
         .bind(&database_run_id)
         .bind(&intent.identity.version_code)
@@ -644,7 +748,7 @@ impl PersistenceLayer {
     ) -> anyhow::Result<()> {
         let identity = state.strategy_identity();
         let database_run_id = self.database_run_id(state.run_id());
-        let mut transaction = self.postgres.begin().await?;
+        let mut transaction = self.begin_workspace_transaction().await?;
         let account_version = lock_account_row(&mut transaction, &self.scope, ts_ms).await?;
         persist_state_rows(
             &mut transaction,
@@ -675,7 +779,7 @@ impl PersistenceLayer {
         );
         let identity = state.strategy_identity();
         let database_run_id = self.database_run_id(state.run_id());
-        let mut transaction = self.postgres.begin().await?;
+        let mut transaction = self.begin_workspace_transaction().await?;
         let account_version = lock_account_row(&mut transaction, &self.scope, ts_ms).await?;
         persist_state_rows(
             &mut transaction,
@@ -713,7 +817,7 @@ impl PersistenceLayer {
         );
         let identity = state.strategy_identity();
         let database_run_id = self.database_run_id(state.run_id());
-        let mut transaction = self.postgres.begin().await?;
+        let mut transaction = self.begin_workspace_transaction().await?;
         let account_version = lock_account_row(&mut transaction, &self.scope, ts_ms).await?;
         insert_identity_and_run(&mut transaction, identity, &database_run_id, None, ts_ms).await?;
         let next_account_version =
@@ -730,12 +834,12 @@ impl PersistenceLayer {
         )
         .await?;
         sqlx::query(
-            "INSERT INTO event_log \
+            "INSERT INTO domain_event_log \
              (tenant_id, account_id, account_version, event_type, run_id, version_code, strategy_build_id, aggregate_type, aggregate_id, payload_json, created_at_ms) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, 'paper_account', $5, $8, $9)",
         )
-        .bind(&self.scope.tenant_id)
-        .bind(&self.scope.account_id)
+        .bind(self.scope.storage_tenant_id())
+        .bind(self.scope.storage_account_id())
         .bind(next_account_version)
         .bind(event_type)
         .bind(&database_run_id)
@@ -781,7 +885,7 @@ impl PersistenceLayer {
     }
 
     pub async fn purge_strategy_data(&self, version_codes: &[&str]) -> anyhow::Result<()> {
-        let mut transaction = self.postgres.begin().await?;
+        let mut transaction = self.begin_workspace_transaction().await?;
         purge_strategy_data_in_transaction(&mut transaction, version_codes).await?;
         transaction.commit().await?;
         Ok(())
@@ -805,7 +909,8 @@ impl PersistenceLayer {
     pub fn database_run_id(&self, run_id: &str) -> String {
         format!(
             "{}:{}:{run_id}",
-            self.scope.tenant_id, self.scope.account_id
+            self.scope.storage_tenant_id(),
+            self.scope.storage_account_id()
         )
     }
 
@@ -887,7 +992,7 @@ impl PersistenceLayer {
         let state = PaperState::fresh_restored_v3(identity.clone());
         let snapshot = state.snapshot(&BTreeMap::<String, f64>::new());
         let ts_ms = chrono::Utc::now().timestamp_millis();
-        let mut transaction = self.postgres.begin().await?;
+        let mut transaction = self.begin_workspace_transaction().await?;
         purge_strategy_data_in_transaction(
             &mut transaction,
             &manifest
@@ -928,6 +1033,7 @@ impl PersistenceLayer {
         run_id: Option<&str>,
     ) -> anyhow::Result<BTreeMap<String, i64>> {
         let database_run_id = run_id.map(|value| self.database_run_id(value));
+        let mut transaction = self.begin_workspace_transaction().await?;
         let mut tables: Vec<&str> = STRATEGY_TABLES.to_vec();
         tables.extend_from_slice(OBSERVABILITY_TABLES);
         if self.table_exists("risk_guard_events").await? {
@@ -944,14 +1050,18 @@ impl PersistenceLayer {
                     )
                     .bind(version_code)
                     .bind(run_id)
-                    .fetch_one(&self.postgres)
+                    .fetch_one(&mut *transaction)
                     .await?
                 } else {
                     sqlx::query_scalar::<_, i64>(
-                        "SELECT COUNT(*) FROM strategy_versions WHERE version_code = $1",
+                        "SELECT COUNT(*) FROM strategy_versions versions \
+                         WHERE versions.version_code = $1 AND EXISTS ( \
+                           SELECT 1 FROM strategy_runs runs \
+                           WHERE runs.version_code = versions.version_code \
+                         )",
                     )
                     .bind(version_code)
-                    .fetch_one(&self.postgres)
+                    .fetch_one(&mut *transaction)
                     .await?
                 }
             } else if let Some(run_id) = database_run_id.as_deref() {
@@ -960,17 +1070,18 @@ impl PersistenceLayer {
                 sqlx::query_scalar::<_, i64>(&statement)
                     .bind(version_code)
                     .bind(run_id)
-                    .fetch_one(&self.postgres)
+                    .fetch_one(&mut *transaction)
                     .await?
             } else {
                 let statement = format!("SELECT COUNT(*) FROM {table} WHERE version_code = $1");
                 sqlx::query_scalar::<_, i64>(&statement)
                     .bind(version_code)
-                    .fetch_one(&self.postgres)
+                    .fetch_one(&mut *transaction)
                     .await?
             };
             counts.insert(table.to_string(), count);
         }
+        transaction.commit().await?;
         Ok(counts)
     }
 
@@ -989,7 +1100,12 @@ impl PersistenceLayer {
         table: &str,
         version_codes: &[String],
     ) -> anyhow::Result<serde_json::Value> {
-        let filter = if table == "app_state_snapshots" {
+        let filter = if table == "strategy_versions" {
+            "version_code = ANY($1) AND EXISTS ( \
+             SELECT 1 FROM strategy_runs runs \
+             WHERE runs.version_code = strategy_versions.version_code \
+             )"
+        } else if table == "workspace_recovery_snapshots" {
             "version_code = ANY($1) OR version_code IS NULL"
         } else {
             "version_code = ANY($1)"
@@ -998,10 +1114,12 @@ impl PersistenceLayer {
             "SELECT COALESCE(jsonb_agg(to_jsonb(selected_rows)), '[]'::jsonb) \
              FROM (SELECT * FROM {table} WHERE {filter}) selected_rows"
         );
+        let mut transaction = self.begin_workspace_transaction().await?;
         let Json(rows) = sqlx::query_scalar::<_, Json<serde_json::Value>>(&statement)
             .bind(version_codes)
-            .fetch_one(&self.postgres)
+            .fetch_one(&mut *transaction)
             .await?;
+        transaction.commit().await?;
         Ok(rows)
     }
 }
@@ -1041,11 +1159,11 @@ async fn purge_strategy_data_in_transaction(
                 .execute(&mut **transaction)
                 .await?;
         }
-        sqlx::query("DELETE FROM event_log WHERE version_code = $1")
+        sqlx::query("DELETE FROM domain_event_log WHERE version_code = $1")
             .bind(version_code)
             .execute(&mut **transaction)
             .await?;
-        sqlx::query("DELETE FROM app_state_snapshots WHERE version_code = $1")
+        sqlx::query("DELETE FROM workspace_recovery_snapshots WHERE version_code = $1")
             .bind(version_code)
             .execute(&mut **transaction)
             .await?;
@@ -1053,12 +1171,11 @@ async fn purge_strategy_data_in_transaction(
             .bind(version_code)
             .execute(&mut **transaction)
             .await?;
-        sqlx::query("DELETE FROM strategy_versions WHERE version_code = $1")
-            .bind(version_code)
-            .execute(&mut **transaction)
-            .await?;
+        // `strategy_versions` is shared catalog data. Retaining an unused
+        // catalog entry is safe; deleting it here could affect another
+        // workspace whose rows are intentionally hidden by RLS.
     }
-    sqlx::query("DELETE FROM app_state_snapshots WHERE version_code IS NULL")
+    sqlx::query("DELETE FROM workspace_recovery_snapshots WHERE version_code IS NULL")
         .execute(&mut **transaction)
         .await?;
     Ok(())
@@ -1223,8 +1340,8 @@ async fn upsert_candidate_event(
            market_snapshot_json = EXCLUDED.market_snapshot_json",
     )
     .bind(&event.event_key)
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .bind(database_run_id)
     .bind(&event.identity.version_code)
     .bind(&event.identity.parent_version)
@@ -1304,8 +1421,8 @@ async fn upsert_position_context_event(
     )
     .bind(&event.event_key)
     .bind(&event.position_key)
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .bind(database_run_id)
     .bind(&event.identity.version_code)
     .bind(&event.identity.parent_version)
@@ -1355,7 +1472,8 @@ async fn upsert_position_context_event(
 fn database_client_intent_id(scope: &AccountScope, client_intent_id: &str) -> String {
     format!(
         "{}:{}:{client_intent_id}",
-        scope.tenant_id, scope.account_id
+        scope.storage_tenant_id(),
+        scope.storage_account_id()
     )
 }
 
@@ -1523,12 +1641,12 @@ async fn persist_state_rows(
 
     if event_type != "scan_checkpoint" {
         sqlx::query(
-            "INSERT INTO event_log \
+            "INSERT INTO domain_event_log \
              (tenant_id, account_id, account_version, event_type, run_id, version_code, strategy_build_id, aggregate_type, aggregate_id, payload_json, created_at_ms) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, 'paper_account', $5, $8, $9)",
         )
-        .bind(&scope.tenant_id)
-        .bind(&scope.account_id)
+        .bind(scope.storage_tenant_id())
+        .bind(scope.storage_account_id())
         .bind(next_account_version)
         .bind(event_type)
         .bind(run_id)
@@ -1574,8 +1692,8 @@ async fn upsert_account_state_current(
            account_version = EXCLUDED.account_version, payload_json = EXCLUDED.payload_json, \
            updated_at_ms = EXCLUDED.updated_at_ms",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .bind(run_id)
     .bind(&identity.version_code)
     .bind(&identity.strategy_build_id)
@@ -1611,8 +1729,8 @@ async fn upsert_equity_candles(
                unrealized_pnl = EXCLUDED.unrealized_pnl, \
                open_positions_count = EXCLUDED.open_positions_count, updated_at_ms = EXCLUDED.updated_at_ms",
         )
-        .bind(&scope.tenant_id)
-        .bind(&scope.account_id)
+        .bind(scope.storage_tenant_id())
+        .bind(scope.storage_account_id())
         .bind(run_id)
         .bind(&identity.version_code)
         .bind(&identity.strategy_build_id)
@@ -1646,8 +1764,8 @@ async fn prune_equity_candles(
          WHERE tenant_id = $1 AND account_id = $2 AND run_id = $3 AND range_key = $4 \
            AND bucket_start_ms + bucket_size_ms <= $5",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .bind(run_id)
     .bind(spec.range)
     .bind(ts_ms - retention_ms)
@@ -1674,8 +1792,8 @@ async fn insert_account_state_backup(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          ON CONFLICT (tenant_id, account_id, account_version) DO NOTHING",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .bind(run_id)
     .bind(&identity.version_code)
     .bind(&identity.strategy_build_id)
@@ -1693,8 +1811,8 @@ async fn insert_account_state_backup(
            ORDER BY created_at_ms DESC, id DESC OFFSET 100\
          )",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -1709,8 +1827,8 @@ async fn lock_account_row(
         "INSERT INTO trading_accounts (tenant_id, account_id, account_version, created_at_ms, updated_at_ms) \
          VALUES ($1, $2, 0, $3, $3) ON CONFLICT (tenant_id, account_id) DO NOTHING",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .bind(ts_ms)
     .execute(&mut **transaction)
     .await?;
@@ -1718,8 +1836,8 @@ async fn lock_account_row(
         "SELECT account_version FROM trading_accounts \
          WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .fetch_one(&mut **transaction)
     .await?;
     anyhow::ensure!(version >= 0, "account_version must not be negative");
@@ -1741,8 +1859,8 @@ async fn advance_account_version(
     )
     .bind(next_version)
     .bind(ts_ms)
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .bind(expected_version)
     .execute(&mut **transaction)
     .await?;
@@ -1769,8 +1887,8 @@ async fn insert_ledger_entry(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          ON CONFLICT (tenant_id, account_id, run_id, trade_id, entry_type) DO NOTHING",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .bind(run_id)
     .bind(&identity.version_code)
     .bind(&identity.strategy_build_id)
@@ -1951,371 +2069,4 @@ fn action_name(action: PaperTradeAction) -> &'static str {
         PaperTradeAction::Open => "open",
         PaperTradeAction::Close => "close",
     }
-}
-
-pub fn postgres_schema_statements() -> Vec<&'static str> {
-    vec![
-        "CREATE TABLE IF NOT EXISTS trading_accounts (
-            tenant_id TEXT NOT NULL,
-            account_id TEXT NOT NULL,
-            account_version BIGINT NOT NULL DEFAULT 0,
-            created_at_ms BIGINT NOT NULL,
-            updated_at_ms BIGINT NOT NULL,
-            PRIMARY KEY (tenant_id, account_id)
-        )",
-        "CREATE TABLE IF NOT EXISTS strategy_versions (
-            version_code TEXT PRIMARY KEY,
-            parent_version TEXT NOT NULL,
-            variant_id TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            name TEXT NOT NULL,
-            description TEXT NOT NULL,
-            status TEXT NOT NULL,
-            config_json JSONB NOT NULL,
-            config_hash TEXT NOT NULL,
-            created_at_ms BIGINT NOT NULL,
-            updated_at_ms BIGINT NOT NULL
-        )",
-        "ALTER TABLE strategy_versions ADD COLUMN IF NOT EXISTS strategy_build_id TEXT",
-        "ALTER TABLE strategy_versions ADD COLUMN IF NOT EXISTS parent_version TEXT",
-        "ALTER TABLE strategy_versions ADD COLUMN IF NOT EXISTS variant_id TEXT",
-        "UPDATE strategy_versions SET parent_version = split_part(version_code, '/', 1)
-            WHERE parent_version IS NULL OR BTRIM(parent_version) = ''",
-        "UPDATE strategy_versions SET variant_id = COALESCE(NULLIF(split_part(version_code, '/', 2), ''), 'baseline')
-            WHERE variant_id IS NULL OR BTRIM(variant_id) = ''",
-        "ALTER TABLE strategy_versions ALTER COLUMN parent_version SET NOT NULL",
-        "ALTER TABLE strategy_versions ALTER COLUMN variant_id SET NOT NULL",
-        "CREATE UNIQUE INDEX IF NOT EXISTS strategy_versions_parent_variant_idx ON strategy_versions
-            (parent_version, variant_id)",
-        "CREATE TABLE IF NOT EXISTS strategy_runs (
-            run_id TEXT PRIMARY KEY,
-            version_code TEXT NOT NULL REFERENCES strategy_versions(version_code),
-            parent_version TEXT NOT NULL,
-            variant_id TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            config_hash TEXT NOT NULL,
-            mode TEXT NOT NULL,
-            initial_equity NUMERIC NOT NULL,
-            current_equity NUMERIC NOT NULL,
-            realized_pnl NUMERIC NOT NULL,
-            unrealized_pnl NUMERIC NOT NULL,
-            fee_total NUMERIC NOT NULL,
-            max_drawdown NUMERIC NOT NULL,
-            status TEXT NOT NULL,
-            start_time_ms BIGINT NOT NULL,
-            end_time_ms BIGINT,
-            fee_model TEXT NOT NULL,
-            slippage_model TEXT NOT NULL,
-            config_snapshot JSONB NOT NULL
-        )",
-        "ALTER TABLE strategy_runs ADD COLUMN IF NOT EXISTS strategy_build_id TEXT",
-        "ALTER TABLE strategy_runs ADD COLUMN IF NOT EXISTS config_hash TEXT",
-        "ALTER TABLE strategy_runs ADD COLUMN IF NOT EXISTS parent_version TEXT",
-        "ALTER TABLE strategy_runs ADD COLUMN IF NOT EXISTS variant_id TEXT",
-        "UPDATE strategy_runs SET parent_version = split_part(version_code, '/', 1)
-            WHERE parent_version IS NULL OR BTRIM(parent_version) = ''",
-        "UPDATE strategy_runs SET variant_id = COALESCE(NULLIF(split_part(version_code, '/', 2), ''), 'baseline')
-            WHERE variant_id IS NULL OR BTRIM(variant_id) = ''",
-        "ALTER TABLE strategy_runs ALTER COLUMN parent_version SET NOT NULL",
-        "ALTER TABLE strategy_runs ALTER COLUMN variant_id SET NOT NULL",
-        "CREATE INDEX IF NOT EXISTS strategy_runs_parent_variant_idx ON strategy_runs
-            (parent_version, variant_id, start_time_ms DESC)",
-        "CREATE TABLE IF NOT EXISTS order_intents (
-            id BIGSERIAL PRIMARY KEY,
-            client_intent_id TEXT UNIQUE NOT NULL,
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            config_hash TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            side TEXT NOT NULL,
-            action TEXT NOT NULL,
-            score INTEGER NOT NULL,
-            primary_signal TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            tags_json JSONB NOT NULL,
-            status TEXT NOT NULL,
-            rejection_reason TEXT,
-            created_at_ms BIGINT NOT NULL
-        )",
-        "CREATE TABLE IF NOT EXISTS strategy_candidate_events (
-            event_key TEXT NOT NULL,
-            tenant_id TEXT NOT NULL,
-            account_id TEXT NOT NULL,
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            parent_version TEXT NOT NULL,
-            variant_id TEXT NOT NULL,
-            experiment_key TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            config_hash TEXT NOT NULL,
-            bucket_start_ms BIGINT NOT NULL,
-            symbol TEXT NOT NULL,
-            side TEXT NOT NULL,
-            primary_signal TEXT NOT NULL,
-            disposition TEXT NOT NULL,
-            rejection_reason TEXT,
-            ranking BIGINT,
-            first_observed_at_ms BIGINT NOT NULL,
-            last_observed_at_ms BIGINT NOT NULL,
-            observation_count BIGINT NOT NULL,
-            first_score INTEGER NOT NULL,
-            high_score INTEGER NOT NULL,
-            low_score INTEGER NOT NULL,
-            last_score INTEGER NOT NULL,
-            reason TEXT NOT NULL,
-            planned_margin NUMERIC NOT NULL,
-            planned_leverage NUMERIC NOT NULL,
-            planned_stop_loss NUMERIC,
-            planned_take_profit NUMERIC,
-            session_context_json JSONB NOT NULL,
-            event_context_json JSONB NOT NULL,
-            risk_tags_json JSONB NOT NULL,
-            feature_snapshot_json JSONB NOT NULL,
-            market_snapshot_json JSONB NOT NULL,
-            PRIMARY KEY (tenant_id, account_id, event_key)
-        )",
-        "CREATE INDEX IF NOT EXISTS strategy_candidate_events_lookup_idx ON strategy_candidate_events
-            (tenant_id, account_id, experiment_key, run_id, bucket_start_ms, symbol)",
-        "CREATE TABLE IF NOT EXISTS fills (
-            id BIGSERIAL PRIMARY KEY,
-            trade_id BIGINT NOT NULL,
-            order_intent_id BIGINT REFERENCES order_intents(id),
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            side TEXT NOT NULL,
-            action TEXT NOT NULL,
-            price NUMERIC NOT NULL,
-            quantity NUMERIC NOT NULL,
-            fee NUMERIC NOT NULL,
-            slippage NUMERIC NOT NULL,
-            trigger_price NUMERIC,
-            actual_slippage_rate NUMERIC,
-            filled_at_ms BIGINT NOT NULL,
-            UNIQUE (run_id, trade_id)
-        )",
-        "ALTER TABLE fills ADD COLUMN IF NOT EXISTS trigger_price NUMERIC",
-        "ALTER TABLE fills ADD COLUMN IF NOT EXISTS actual_slippage_rate NUMERIC",
-        "CREATE TABLE IF NOT EXISTS positions (
-            position_key TEXT PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            side TEXT NOT NULL,
-            entry_price NUMERIC NOT NULL,
-            mark_price NUMERIC NOT NULL,
-            margin NUMERIC NOT NULL,
-            leverage NUMERIC NOT NULL,
-            quantity NUMERIC NOT NULL,
-            unrealized_pnl NUMERIC NOT NULL,
-            stop_loss NUMERIC,
-            take_profit NUMERIC,
-            expire_at_ms BIGINT,
-            primary_signal TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            tags_json JSONB NOT NULL,
-            status TEXT NOT NULL,
-            opened_at_ms BIGINT NOT NULL,
-            closed_at_ms BIGINT
-        )",
-        "CREATE TABLE IF NOT EXISTS position_context_events (
-            event_key TEXT NOT NULL,
-            position_key TEXT NOT NULL,
-            tenant_id TEXT NOT NULL,
-            account_id TEXT NOT NULL,
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            parent_version TEXT NOT NULL,
-            variant_id TEXT NOT NULL,
-            experiment_key TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            config_hash TEXT NOT NULL,
-            event_kind TEXT NOT NULL,
-            bucket_start_ms BIGINT NOT NULL,
-            symbol TEXT NOT NULL,
-            side TEXT NOT NULL,
-            primary_signal TEXT NOT NULL,
-            opened_at_ms BIGINT NOT NULL,
-            first_observed_at_ms BIGINT NOT NULL,
-            last_observed_at_ms BIGINT NOT NULL,
-            observation_count BIGINT NOT NULL,
-            position_age_ms BIGINT NOT NULL,
-            current_score INTEGER,
-            open_mark_price NUMERIC NOT NULL,
-            high_mark_price NUMERIC NOT NULL,
-            low_mark_price NUMERIC NOT NULL,
-            close_mark_price NUMERIC NOT NULL,
-            open_pnl NUMERIC NOT NULL,
-            high_pnl NUMERIC NOT NULL,
-            low_pnl NUMERIC NOT NULL,
-            close_pnl NUMERIC NOT NULL,
-            open_pnl_pct NUMERIC NOT NULL,
-            mfe_pnl_pct NUMERIC NOT NULL,
-            mae_pnl_pct NUMERIC NOT NULL,
-            close_pnl_pct NUMERIC NOT NULL,
-            mfe_observed_at_ms BIGINT NOT NULL,
-            mae_observed_at_ms BIGINT NOT NULL,
-            entry_price NUMERIC NOT NULL,
-            margin NUMERIC NOT NULL,
-            leverage NUMERIC NOT NULL,
-            stop_loss NUMERIC,
-            take_profit NUMERIC,
-            btc_context_opposed BOOLEAN,
-            risk_tags_json JSONB NOT NULL,
-            feature_snapshot_json JSONB NOT NULL,
-            market_snapshot_json JSONB NOT NULL,
-            PRIMARY KEY (tenant_id, account_id, event_key)
-        )",
-        "CREATE INDEX IF NOT EXISTS position_context_events_lookup_idx ON position_context_events
-            (tenant_id, account_id, experiment_key, run_id, position_key, bucket_start_ms)",
-        "CREATE TABLE IF NOT EXISTS closed_trades (
-            id BIGSERIAL PRIMARY KEY,
-            closed_position_id BIGINT NOT NULL,
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            side TEXT NOT NULL,
-            entry_price NUMERIC NOT NULL,
-            exit_price NUMERIC NOT NULL,
-            margin NUMERIC NOT NULL,
-            leverage NUMERIC NOT NULL,
-            quantity NUMERIC NOT NULL,
-            gross_pnl NUMERIC NOT NULL,
-            fee NUMERIC NOT NULL,
-            net_pnl NUMERIC NOT NULL,
-            primary_signal TEXT NOT NULL,
-            tags_json JSONB NOT NULL,
-            exit_reason TEXT NOT NULL,
-            stop_loss NUMERIC,
-            take_profit NUMERIC,
-            expire_at_ms BIGINT,
-            trigger_price NUMERIC,
-            actual_slippage_rate NUMERIC,
-            hold_seconds BIGINT NOT NULL,
-            opened_at_ms BIGINT NOT NULL,
-            closed_at_ms BIGINT NOT NULL,
-            UNIQUE (run_id, closed_position_id)
-        )",
-        "ALTER TABLE closed_trades ADD COLUMN IF NOT EXISTS trigger_price NUMERIC",
-        "ALTER TABLE closed_trades ADD COLUMN IF NOT EXISTS actual_slippage_rate NUMERIC",
-        "CREATE TABLE IF NOT EXISTS equity_snapshots (
-            id BIGSERIAL PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            timestamp_ms BIGINT NOT NULL,
-            equity NUMERIC NOT NULL,
-            realized_pnl NUMERIC NOT NULL,
-            unrealized_pnl NUMERIC NOT NULL,
-            drawdown NUMERIC NOT NULL,
-            open_positions_count BIGINT NOT NULL,
-            UNIQUE (run_id, timestamp_ms)
-        )",
-        "CREATE TABLE IF NOT EXISTS equity_candles (
-            tenant_id TEXT NOT NULL,
-            account_id TEXT NOT NULL,
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            range_key TEXT NOT NULL,
-            bucket_start_ms BIGINT NOT NULL,
-            bucket_size_ms BIGINT NOT NULL,
-            open_equity NUMERIC NOT NULL,
-            high_equity NUMERIC NOT NULL,
-            low_equity NUMERIC NOT NULL,
-            close_equity NUMERIC NOT NULL,
-            realized_pnl NUMERIC NOT NULL,
-            unrealized_pnl NUMERIC NOT NULL,
-            open_positions_count BIGINT NOT NULL,
-            updated_at_ms BIGINT NOT NULL,
-            PRIMARY KEY (tenant_id, account_id, run_id, range_key, bucket_start_ms)
-        )",
-        "CREATE INDEX IF NOT EXISTS equity_candles_lookup_idx ON equity_candles
-            (tenant_id, account_id, version_code, strategy_build_id, run_id, range_key, bucket_start_ms)",
-        "CREATE TABLE IF NOT EXISTS ledger_entries (
-            id BIGSERIAL PRIMARY KEY,
-            tenant_id TEXT NOT NULL,
-            account_id TEXT NOT NULL,
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            trade_id BIGINT NOT NULL,
-            entry_type TEXT NOT NULL,
-            amount NUMERIC NOT NULL,
-            created_at_ms BIGINT NOT NULL,
-            UNIQUE (tenant_id, account_id, run_id, trade_id, entry_type)
-        )",
-        "CREATE TABLE IF NOT EXISTS event_log (
-            id BIGSERIAL PRIMARY KEY,
-            tenant_id TEXT NOT NULL DEFAULT 'default',
-            account_id TEXT NOT NULL DEFAULT 'paper',
-            account_version BIGINT,
-            event_type TEXT NOT NULL,
-            run_id TEXT,
-            version_code TEXT,
-            strategy_build_id TEXT,
-            aggregate_type TEXT NOT NULL,
-            aggregate_id TEXT NOT NULL,
-            payload_json JSONB NOT NULL,
-            created_at_ms BIGINT NOT NULL
-        )",
-        "ALTER TABLE event_log ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
-        "ALTER TABLE event_log ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT 'paper'",
-        "ALTER TABLE event_log ADD COLUMN IF NOT EXISTS account_version BIGINT",
-        "CREATE UNIQUE INDEX IF NOT EXISTS event_log_account_version_idx ON event_log
-            (tenant_id, account_id, account_version) WHERE account_version IS NOT NULL",
-        "CREATE TABLE IF NOT EXISTS app_state_snapshots (
-            id BIGSERIAL PRIMARY KEY,
-            tenant_id TEXT NOT NULL DEFAULT 'default',
-            account_id TEXT NOT NULL DEFAULT 'paper',
-            snapshot_key TEXT NOT NULL,
-            run_id TEXT,
-            version_code TEXT,
-            strategy_build_id TEXT,
-            config_hash TEXT,
-            payload_json JSONB NOT NULL,
-            created_at_ms BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT
-        )",
-        "ALTER TABLE app_state_snapshots ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'",
-        "ALTER TABLE app_state_snapshots ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT 'paper'",
-        "CREATE INDEX IF NOT EXISTS app_state_tenant_identity_idx ON app_state_snapshots
-            (tenant_id, account_id, version_code, strategy_build_id, config_hash, id DESC)",
-        "CREATE TABLE IF NOT EXISTS account_state_current (
-            tenant_id TEXT NOT NULL,
-            account_id TEXT NOT NULL,
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            config_hash TEXT NOT NULL,
-            account_version BIGINT NOT NULL,
-            payload_json JSONB NOT NULL,
-            updated_at_ms BIGINT NOT NULL,
-            PRIMARY KEY (tenant_id, account_id, run_id)
-        )",
-        "ALTER TABLE account_state_current DROP CONSTRAINT IF EXISTS account_state_current_pkey",
-        "CREATE UNIQUE INDEX IF NOT EXISTS account_state_current_scope_run_idx ON account_state_current
-            (tenant_id, account_id, run_id)",
-        "CREATE INDEX IF NOT EXISTS account_state_current_identity_idx ON account_state_current
-            (tenant_id, account_id, version_code, strategy_build_id, config_hash, updated_at_ms DESC)",
-        "CREATE TABLE IF NOT EXISTS account_state_backups (
-            id BIGSERIAL PRIMARY KEY,
-            tenant_id TEXT NOT NULL,
-            account_id TEXT NOT NULL,
-            run_id TEXT NOT NULL,
-            version_code TEXT NOT NULL,
-            strategy_build_id TEXT NOT NULL,
-            config_hash TEXT NOT NULL,
-            account_version BIGINT NOT NULL,
-            event_type TEXT NOT NULL,
-            payload_json JSONB NOT NULL,
-            created_at_ms BIGINT NOT NULL,
-            UNIQUE (tenant_id, account_id, account_version)
-        )",
-        "CREATE INDEX IF NOT EXISTS account_state_backups_lookup_idx ON account_state_backups
-            (tenant_id, account_id, created_at_ms DESC)",
-    ]
 }

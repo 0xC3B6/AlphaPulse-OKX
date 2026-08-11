@@ -27,6 +27,7 @@ use crate::{
     okx::rest::OkxRestClient,
     paper::{PaperError, PaperOrderRequest, PaperState},
     persistence::PersistenceLayer,
+    risk_safety::AccountScope,
     runtime,
     state::{BackendEvent, PaperTransitionError, RadarState},
     strategy_identity::{StrategyIdentity, STRATEGY_VERSION_CODE},
@@ -153,8 +154,12 @@ async fn initialize_auth(config: &AppConfig) -> anyhow::Result<Option<AuthRuntim
 }
 
 pub async fn initialize_state(config: &AppConfig) -> anyhow::Result<RadarState> {
-    let persistence = PersistenceLayer::connect_required(config).await?;
-    persistence.initialize().await?;
+    let persistence_layer = PersistenceLayer::connect_required(config).await?;
+    persistence_layer.initialize().await?;
+    // The anonymous compatibility runtime remains bound only to migrated
+    // legacy data. Authenticated workspaces are loaded through their explicit
+    // server-derived scope as the workspace runtime registry is introduced.
+    let persistence = persistence_layer.for_workspace(AccountScope::legacy());
     let identity = StrategyIdentity::restored_v3();
     let active_config = AutoStrategyConfig::default();
     let paper = match persistence.load_paper_state(&identity).await? {

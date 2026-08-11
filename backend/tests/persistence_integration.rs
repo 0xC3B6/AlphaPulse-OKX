@@ -7,11 +7,15 @@ use alphapulse_okx_backend::{
     observability::{PositionContextEvent, PositionContextEventKind, StrategyCandidateEvent},
     paper::{PaperOrderRequest, PaperSide, PaperState},
     persistence::{PersistedOrderIntent, PersistedTransition, PersistenceLayer},
+    risk_safety::AccountScope,
     server,
     state::RadarState,
     strategy_identity::{StrategyIdentity, StrategyRunMode, INITIAL_RUN_ID},
+    tenancy::WorkspaceId,
 };
 use redis::AsyncCommands;
+use sqlx::Acquire;
+use std::str::FromStr;
 
 #[tokio::test]
 #[ignore = "requires docker compose PostgreSQL and Redis"]
@@ -28,7 +32,7 @@ async fn initialize_records_sqlx_migration_history() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(applied_migrations >= 7);
+    assert!(applied_migrations >= 8);
 }
 
 #[tokio::test]
@@ -37,6 +41,7 @@ async fn baseline_and_shadow_keep_independent_restart_checkpoints() {
     let config = test_config(false);
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
     persistence.initialize().await.unwrap();
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     persistence
         .purge_strategy_data(&["v0.1.3", "v0.1.3/session_execution_guard"])
         .await
@@ -128,8 +133,8 @@ async fn baseline_and_shadow_keep_independent_restart_checkpoints() {
         "SELECT COUNT(*) FROM account_state_current \
          WHERE tenant_id = $1 AND account_id = $2 AND run_id = ANY($3)",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .bind(vec![
         persistence.database_run_id(baseline.run_id()),
         persistence.database_run_id(shadow_run_id),
@@ -147,29 +152,37 @@ async fn baseline_and_shadow_keep_independent_restart_checkpoints() {
 
 #[tokio::test]
 #[ignore = "requires docker compose PostgreSQL and Redis"]
-async fn two_tenants_can_persist_the_same_strategy_run_without_key_collisions() {
+async fn workspace_scopes_keep_the_same_logical_strategy_run_isolated() {
     let database_url = std::env::var("ALPHAPULSE_TEST_DATABASE_URL").unwrap();
     let redis_url = std::env::var("ALPHAPULSE_TEST_REDIS_URL").unwrap();
-    let left_config = AppConfig::from_env_pairs([
+    let config = AppConfig::from_env_pairs([
         ("ALPHAPULSE_DATABASE_URL", database_url.as_str()),
         ("ALPHAPULSE_REDIS_URL", redis_url.as_str()),
-        ("ALPHAPULSE_TENANT_ID", "tenant-left"),
-        ("ALPHAPULSE_ACCOUNT_ID", "paper"),
     ]);
-    let right_config = AppConfig::from_env_pairs([
-        ("ALPHAPULSE_DATABASE_URL", database_url.as_str()),
-        ("ALPHAPULSE_REDIS_URL", redis_url.as_str()),
-        ("ALPHAPULSE_TENANT_ID", "tenant-right"),
-        ("ALPHAPULSE_ACCOUNT_ID", "paper"),
-    ]);
-    let left = PersistenceLayer::connect_required(&left_config)
+    let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
+    persistence.initialize().await.unwrap();
+    let left_workspace = WorkspaceId::from_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
+    let right_workspace = WorkspaceId::from_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap();
+    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
+    for (workspace_id, name) in [(left_workspace, "RLS Left"), (right_workspace, "RLS Right")] {
+        sqlx::query(
+            "INSERT INTO workspaces (id, kind, status, name, created_at_ms, updated_at_ms) \
+             VALUES ($1, 'personal', 'active', $2, 0, 0) \
+             ON CONFLICT (id) DO UPDATE SET status = 'active', suspended_reason = NULL",
+        )
+        .bind(workspace_id.as_uuid())
+        .bind(name)
+        .execute(&pool)
         .await
         .unwrap();
-    let right = PersistenceLayer::connect_required(&right_config)
-        .await
-        .unwrap();
-    left.initialize().await.unwrap();
+    }
+    let left = persistence.for_workspace(AccountScope::for_workspace(left_workspace));
+    let right = persistence.for_workspace(AccountScope::for_workspace(right_workspace));
     left.purge_strategy_data(&["v0.1.3", "v0.1.4"])
+        .await
+        .unwrap();
+    right
+        .purge_strategy_data(&["v0.1.3", "v0.1.4"])
         .await
         .unwrap();
     let paper = PaperState::fresh_restored_v3(StrategyIdentity::restored_v3());
@@ -181,44 +194,39 @@ async fn two_tenants_can_persist_the_same_strategy_run_without_key_collisions() 
         .await
         .unwrap();
 
-    let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let run_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM strategy_runs WHERE run_id = ANY($1)")
-            .bind(vec![
-                left.database_run_id(INITIAL_RUN_ID),
-                right.database_run_id(INITIAL_RUN_ID),
-            ])
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(run_count, 2);
-    let experiment_identities = sqlx::query_as::<_, (String, String)>(
-        "SELECT DISTINCT parent_version, variant_id FROM strategy_runs WHERE run_id = ANY($1)",
-    )
-    .bind(vec![
-        left.database_run_id(INITIAL_RUN_ID),
-        right.database_run_id(INITIAL_RUN_ID),
-    ])
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        experiment_identities,
-        vec![("v0.1.3".to_string(), "baseline".to_string())]
-    );
-    let current_state_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM account_state_current WHERE tenant_id = ANY($1) AND account_id = 'paper'",
-    )
-    .bind(vec!["tenant-left", "tenant-right"])
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(current_state_count, 2);
-    let legacy_snapshot_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_state_snapshots")
-        .fetch_one(&pool)
+    assert!(left
+        .load_paper_state_for_run(&StrategyIdentity::restored_v3(), INITIAL_RUN_ID)
         .await
-        .unwrap();
-    assert_eq!(legacy_snapshot_count, 0);
+        .unwrap()
+        .is_some());
+    assert!(right
+        .load_paper_state_for_run(&StrategyIdentity::restored_v3(), INITIAL_RUN_ID)
+        .await
+        .unwrap()
+        .is_some());
+
+    // The compose test role is a PostgreSQL superuser, which intentionally
+    // bypasses RLS. Reassign one real private table to a non-superuser owner
+    // and assume that role to prove `FORCE ROW LEVEL SECURITY` also constrains
+    // the application table owner.
+    sqlx::raw_sql(
+        "DO $$ BEGIN \
+         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'alphapulse_rls_test_owner') THEN \
+           CREATE ROLE alphapulse_rls_test_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT; \
+         END IF; \
+         END $$; \
+         ALTER TABLE account_state_current OWNER TO alphapulse_rls_test_owner",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let hidden_count = visible_account_state_count(&pool, None).await;
+    assert_eq!(hidden_count, 0);
+
+    let left_count = visible_account_state_count(&pool, Some(left_workspace)).await;
+    let right_count = visible_account_state_count(&pool, Some(right_workspace)).await;
+    assert_eq!(left_count, 1);
+    assert_eq!(right_count, 1);
 }
 
 #[tokio::test]
@@ -227,6 +235,7 @@ async fn transition_locks_account_advances_version_and_writes_ledger() {
     let config = test_config(true);
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
     persistence.initialize().await.unwrap();
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     persistence
         .purge_strategy_data(&["v0.1.3", "v0.1.4"])
         .await
@@ -238,8 +247,8 @@ async fn transition_locks_account_advances_version_and_writes_ledger() {
     let version_before = sqlx::query_scalar::<_, i64>(
         "SELECT account_version FROM trading_accounts WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .fetch_optional(&pool)
     .await
     .unwrap()
@@ -273,8 +282,8 @@ async fn transition_locks_account_advances_version_and_writes_ledger() {
     let version_after: i64 = sqlx::query_scalar(
         "SELECT account_version FROM trading_accounts WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -282,18 +291,18 @@ async fn transition_locks_account_advances_version_and_writes_ledger() {
     let ledger_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM ledger_entries WHERE tenant_id = $1 AND account_id = $2 AND run_id = $3",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .bind(persistence.database_run_id(INITIAL_RUN_ID))
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(ledger_count, 1);
     let logged_version: i64 = sqlx::query_scalar(
-        "SELECT account_version FROM event_log WHERE tenant_id = $1 AND account_id = $2 ORDER BY id DESC LIMIT 1",
+        "SELECT account_version FROM domain_event_log WHERE tenant_id = $1 AND account_id = $2 ORDER BY id DESC LIMIT 1",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -302,8 +311,8 @@ async fn transition_locks_account_advances_version_and_writes_ledger() {
         "SELECT account_version, event_type FROM account_state_backups \
          WHERE tenant_id = $1 AND account_id = $2 ORDER BY id DESC LIMIT 1",
     )
-    .bind(&scope.tenant_id)
-    .bind(&scope.account_id)
+    .bind(scope.storage_tenant_id())
+    .bind(scope.storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -316,6 +325,7 @@ async fn scan_updates_one_current_state_and_equity_buckets_without_audit_noise()
     let config = test_config(true);
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
     persistence.initialize().await.unwrap();
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     persistence
         .purge_strategy_data(&["v0.1.3", "v0.1.4"])
         .await
@@ -344,8 +354,8 @@ async fn scan_updates_one_current_state_and_equity_buckets_without_audit_noise()
     let current_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM account_state_current WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -353,17 +363,17 @@ async fn scan_updates_one_current_state_and_equity_buckets_without_audit_noise()
     let candle_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM equity_candles WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(candle_count, 5);
     let event_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM event_log WHERE tenant_id = $1 AND account_id = $2",
+        "SELECT COUNT(*) FROM domain_event_log WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -371,8 +381,8 @@ async fn scan_updates_one_current_state_and_equity_buckets_without_audit_noise()
     let backup_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM account_state_backups WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -390,6 +400,7 @@ async fn observability_events_are_bucketed_and_keyed_by_experiment_run() {
     let config = test_config(true);
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
     persistence.initialize().await.unwrap();
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     persistence
         .purge_strategy_data(&["v0.1.3", "v0.1.4"])
         .await
@@ -464,8 +475,8 @@ async fn observability_events_are_bucketed_and_keyed_by_experiment_run() {
         "SELECT observation_count, disposition, experiment_key, run_id \
          FROM strategy_candidate_events WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -478,8 +489,8 @@ async fn observability_events_are_bucketed_and_keyed_by_experiment_run() {
         "SELECT observation_count, event_kind, experiment_key \
          FROM position_context_events WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -494,6 +505,7 @@ async fn critical_recovery_points_keep_only_the_latest_one_hundred_backups() {
     let config = test_config(true);
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
     persistence.initialize().await.unwrap();
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     persistence
         .purge_strategy_data(&["v0.1.3", "v0.1.4"])
         .await
@@ -514,8 +526,8 @@ async fn critical_recovery_points_keep_only_the_latest_one_hundred_backups() {
     let backup_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM account_state_backups WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -523,8 +535,8 @@ async fn critical_recovery_points_keep_only_the_latest_one_hundred_backups() {
     let current_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM account_state_current WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -537,6 +549,7 @@ async fn restart_restores_balance_positions_protection_history_and_ids() {
     let config = test_config(true);
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
     persistence.initialize().await.unwrap();
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     persistence
         .purge_strategy_data(&["v0.1.3", "v0.1.4"])
         .await
@@ -603,8 +616,8 @@ async fn restart_restores_balance_positions_protection_history_and_ids() {
         "SELECT event_type FROM account_state_backups WHERE tenant_id = $1 AND account_id = $2 \
          ORDER BY id DESC LIMIT 1",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -612,8 +625,8 @@ async fn restart_restores_balance_positions_protection_history_and_ids() {
     let candle_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM equity_candles WHERE tenant_id = $1 AND account_id = $2",
     )
-    .bind(&persistence.account_scope().tenant_id)
-    .bind(&persistence.account_scope().account_id)
+    .bind(persistence.account_scope().storage_tenant_id())
+    .bind(persistence.account_scope().storage_account_id())
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -661,6 +674,7 @@ async fn default_account_migrates_legacy_equity_snapshots_after_scoping_upgrade(
     let database_url = config.database_url.clone().unwrap();
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
     persistence.initialize().await.unwrap();
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     persistence
         .purge_strategy_data(&["v0.1.3", "v0.1.4"])
         .await
@@ -676,6 +690,12 @@ async fn default_account_migrates_legacy_equity_snapshots_after_scoping_upgrade(
     let legacy_open_ms = bucket_start_ms + 100;
     let legacy_close_ms = bucket_start_ms + 200;
     let current_state_ms = bucket_start_ms + 300;
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+        .bind(persistence.account_scope().workspace_id().to_string())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO equity_snapshots \
          (run_id, version_code, strategy_build_id, timestamp_ms, equity, realized_pnl, \
@@ -688,9 +708,10 @@ async fn default_account_migrates_legacy_equity_snapshots_after_scoping_upgrade(
     .bind(&identity.strategy_build_id)
     .bind(legacy_open_ms)
     .bind(legacy_close_ms)
-    .execute(&pool)
+    .execute(&mut *transaction)
     .await
     .unwrap();
+    transaction.commit().await.unwrap();
 
     let paper = PaperState::fresh_restored_v3(identity.clone());
     let scoped_snapshot = paper.snapshot(&BTreeMap::<String, f64>::new());
@@ -707,15 +728,12 @@ async fn default_account_migrates_legacy_equity_snapshots_after_scoping_upgrade(
     assert_persisted_decimal_eq(curves["1d"][0].open_equity, 9_990.0);
     assert_persisted_decimal_eq(curves["1d"][0].close_equity, scoped_snapshot.equity);
 
-    let isolated_config = AppConfig::from_env_pairs([
-        ("ALPHAPULSE_DATABASE_URL", database_url.as_str()),
-        ("ALPHAPULSE_REQUIRE_DATABASE", "true"),
-        ("ALPHAPULSE_TENANT_ID", "isolated-tenant"),
-        ("ALPHAPULSE_ACCOUNT_ID", "paper"),
-    ]);
-    let isolated = PersistenceLayer::connect_required(&isolated_config)
+    let isolated = PersistenceLayer::connect_required(&config)
         .await
-        .unwrap();
+        .unwrap()
+        .for_workspace(AccountScope::for_workspace(
+            WorkspaceId::from_str("cccccccc-cccc-4ccc-8ccc-cccccccccccc").unwrap(),
+        ));
     let isolated_curves = isolated
         .load_equity_curves(&identity, paper.run_id())
         .await
@@ -729,6 +747,7 @@ async fn failed_fill_rolls_back_intent_position_and_checkpoint() {
     let config = test_config(true);
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
     persistence.initialize().await.unwrap();
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     persistence
         .purge_strategy_data(&["v0.1.3", "v0.1.4"])
         .await
@@ -801,6 +820,7 @@ async fn clearing_redis_can_be_rebuilt_from_committed_dashboard() {
     let redis_url = config.redis_url.clone().unwrap();
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
     persistence.initialize().await.unwrap();
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     let paper = PaperState::fresh_restored_v3(StrategyIdentity::restored_v3());
     persistence
         .persist_checkpoint(&paper, &paper.snapshot(&BTreeMap::<String, f64>::new()), 20)
@@ -832,6 +852,7 @@ async fn redis_failure_does_not_undo_postgres_transition() {
     ]);
     let persistence = PersistenceLayer::connect_required(&config).await.unwrap();
     persistence.initialize().await.unwrap();
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     persistence
         .purge_strategy_data(&["v0.1.3", "v0.1.4"])
         .await
@@ -877,6 +898,35 @@ fn test_config(with_redis: bool) -> AppConfig {
         pairs.push(("ALPHAPULSE_REDIS_URL", redis_url.as_str()));
     }
     AppConfig::from_env_pairs(pairs)
+}
+
+async fn visible_account_state_count(
+    pool: &sqlx::PgPool,
+    workspace_id: Option<WorkspaceId>,
+) -> i64 {
+    let mut connection = pool.acquire().await.unwrap();
+    sqlx::raw_sql("SET ROLE alphapulse_rls_test_owner")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    if let Some(workspace_id) = workspace_id {
+        sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+            .bind(workspace_id.to_string())
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+    }
+    let count = sqlx::query_scalar("SELECT COUNT(*) FROM account_state_current")
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    count
 }
 
 fn automatic(

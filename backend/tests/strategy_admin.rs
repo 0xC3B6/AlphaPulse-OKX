@@ -4,6 +4,7 @@ use alphapulse_okx_backend::{
     config::AppConfig,
     paper::PaperState,
     persistence::PersistenceLayer,
+    risk_safety::AccountScope,
     strategy_identity::{StrategyIdentity, INITIAL_RUN_ID},
 };
 use sha2::{Digest, Sha256};
@@ -24,6 +25,7 @@ async fn verified_backup_precedes_single_restored_v3_reset() -> anyhow::Result<(
     ]);
     let persistence = PersistenceLayer::connect_required(&config).await?;
     persistence.initialize().await?;
+    let persistence = persistence.for_workspace(AccountScope::legacy());
     persistence
         .purge_strategy_data(&["v0.1.3", "v0.1.4"])
         .await?;

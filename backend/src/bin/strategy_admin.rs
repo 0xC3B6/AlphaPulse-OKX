@@ -4,6 +4,7 @@ use alphapulse_okx_backend::{
     config::AppConfig,
     control_plane::{InvitationCode, InvitationTokenDigest},
     persistence::PersistenceLayer,
+    risk_safety::AccountScope,
     strategy_identity::StrategyIdentity,
 };
 use anyhow::Context;
@@ -24,16 +25,22 @@ const WORKSPACE_TABLES: &[&str] = &[
     "closed_trades",
     "equity_snapshots",
     "ledger_entries",
-    "event_log",
-    "app_state_snapshots",
+    "domain_event_log",
+    "workspace_recovery_snapshots",
+    "strategy_candidate_events",
+    "position_context_events",
+    "equity_candles",
+    "account_state_current",
+    "account_state_backups",
 ];
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let command = parse_command(std::env::args().skip(1))?;
     let config = AppConfig::load();
-    let persistence = PersistenceLayer::connect_required(&config).await?;
-    persistence.initialize().await?;
+    let persistence_layer = PersistenceLayer::connect_required(&config).await?;
+    persistence_layer.initialize().await?;
+    let persistence = persistence_layer.for_workspace(AccountScope::legacy());
 
     match command {
         Command::Backup { output } => {
@@ -195,6 +202,11 @@ struct WorkspaceTableManifest {
 
 async fn export_workspace_manifest(pool: &PgPool, output: &PathBuf) -> anyhow::Result<()> {
     let legacy_workspace_id = Uuid::parse_str(LEGACY_WORKSPACE_ID)?;
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+        .bind(legacy_workspace_id.to_string())
+        .execute(&mut *transaction)
+        .await?;
     let legacy_owner_status = sqlx::query_scalar::<_, String>(
         "SELECT users.status FROM memberships \
          JOIN users ON users.id = memberships.user_id \
@@ -202,27 +214,28 @@ async fn export_workspace_manifest(pool: &PgPool, output: &PathBuf) -> anyhow::R
            AND memberships.status = 'active'",
     )
     .bind(legacy_workspace_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *transaction)
     .await?;
     let mut tables = BTreeMap::new();
     for table in WORKSPACE_TABLES {
         let summary_statement =
             format!("SELECT COUNT(*), COUNT(*) FILTER (WHERE workspace_id IS NULL) FROM {table}");
-        let (row_count, unowned_rows): (i64, i64) =
-            sqlx::query_as(&summary_statement).fetch_one(pool).await?;
+        let (row_count, unowned_rows): (i64, i64) = sqlx::query_as(&summary_statement)
+            .fetch_one(&mut *transaction)
+            .await?;
         let workspaces_statement = format!(
             "SELECT workspace_id::TEXT FROM {table} WHERE workspace_id IS NOT NULL \
              GROUP BY workspace_id ORDER BY workspace_id"
         );
         let workspace_ids = sqlx::query_scalar::<_, String>(&workspaces_statement)
-            .fetch_all(pool)
+            .fetch_all(&mut *transaction)
             .await?;
         let content_statement = format!(
             "SELECT COALESCE(jsonb_agg(row_data ORDER BY row_data::TEXT), '[]'::JSONB) \
              FROM (SELECT to_jsonb(source_row) - 'workspace_id' row_data FROM {table} source_row) rows"
         );
         let Json(content) = sqlx::query_scalar::<_, Json<Value>>(&content_statement)
-            .fetch_one(pool)
+            .fetch_one(&mut *transaction)
             .await?;
         let content_sha256_without_workspace_id =
             format!("{:x}", Sha256::digest(content.to_string()));
@@ -236,6 +249,7 @@ async fn export_workspace_manifest(pool: &PgPool, output: &PathBuf) -> anyhow::R
             },
         );
     }
+    transaction.commit().await?;
     let manifest = WorkspaceMigrationManifest {
         format_version: 1,
         legacy_workspace_id: legacy_workspace_id.to_string(),
