@@ -25,6 +25,7 @@ SERVICE_NAME=alphapulse-okx
 ENV_FILE=/etc/alphapulse-okx.env
 RELEASE="$APP_DIR/releases/$APP_SHA"
 SNAPSHOT_URL=http://127.0.0.1:8787/api/snapshot
+HEALTH_URL=http://127.0.0.1:8787/api/health
 PREVIOUS_RELEASE=""
 
 if [[ -L "$APP_DIR/current" ]]; then
@@ -161,13 +162,19 @@ systemctl restart "$SERVICE_NAME"
 
 deployment_healthy=false
 for _ in $(seq 1 30); do
-  if snapshot="$(curl --fail --silent --show-error "$SNAPSHOT_URL" 2>/dev/null)" &&
-    jq -e '
-      .paper.strategy_version == "v0.1.3" and
-      .paper.strategy_build_id == "legacy-v3-replay-2026-07-10" and
-      .paper.persistence.status == "healthy" and
-      .persistence.status == "healthy"
-    ' >/dev/null <<<"$snapshot"; then
+  if [[ "${ALPHAPULSE_AUTH_MODE:-disabled}" == "disabled" ]]; then
+    if snapshot="$(curl --fail --silent --show-error "$SNAPSHOT_URL" 2>/dev/null)" &&
+      jq -e '
+        .paper.strategy_version == "v0.1.3" and
+        .paper.strategy_build_id == "legacy-v3-replay-2026-07-10" and
+        .paper.persistence.status == "healthy" and
+        .persistence.status == "healthy"
+      ' >/dev/null <<<"$snapshot"; then
+      deployment_healthy=true
+      break
+    fi
+  elif curl --fail --silent --show-error "$HEALTH_URL" 2>/dev/null | grep -qx 'ok'; then
+    # Private snapshot data is intentionally unavailable without a session.
     deployment_healthy=true
     break
   fi
@@ -175,7 +182,7 @@ for _ in $(seq 1 30); do
 done
 if [[ "$deployment_healthy" != "true" ]]; then
   journalctl -u "$SERVICE_NAME" --no-pager -n 100 >&2 || true
-  echo "Restored v3 did not pass its persistence-aware health check" >&2
+  echo "Application did not pass its deployment health check" >&2
   exit 1
 fi
 

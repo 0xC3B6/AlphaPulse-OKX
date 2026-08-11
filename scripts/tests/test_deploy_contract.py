@@ -45,6 +45,8 @@ class DeployContractTest(unittest.TestCase):
             'ln -sfn "$RELEASE" "$APP_DIR/current"',
             'systemctl restart "$SERVICE_NAME"',
             'curl --fail --silent --show-error "$SNAPSHOT_URL"',
+            'curl --fail --silent --show-error "$HEALTH_URL"',
+            '"${ALPHAPULSE_AUTH_MODE:-disabled}" == "disabled"',
             '.paper.strategy_version == "v0.1.3"',
             '.persistence.status == "healthy"',
         ):

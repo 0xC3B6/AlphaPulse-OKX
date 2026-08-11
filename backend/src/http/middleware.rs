@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
+use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -30,6 +31,14 @@ pub struct RequestMetadata {
     pub request_id: String,
     pub csrf_token: String,
     pub session_created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccountSecurity {
+    pub username: Option<String>,
+    pub password_change_required: bool,
+    pub email: Option<String>,
+    pub email_verified: bool,
 }
 
 impl std::fmt::Debug for RequestMetadata {
@@ -88,7 +97,8 @@ impl RequestAuthServices {
             Option<String>,
         );
         let row = sqlx::query_as::<_, ContextRow>(
-            "SELECT users.display_name, users.status, users.suspended_reason, identity.email, \
+            "SELECT users.display_name, users.status, users.suspended_reason, \
+                    COALESCE(contact_email.email, identity.email), \
                     workspaces.name, workspaces.status, workspaces.suspended_reason, \
                     memberships.role, memberships.status, preferences.locale, \
                     preferences.theme, preferences.timezone \
@@ -98,6 +108,7 @@ impl RequestAuthServices {
                  SELECT email FROM identities WHERE identities.user_id = users.id \
                  ORDER BY last_login_at_ms DESC NULLS LAST, created_at_ms DESC LIMIT 1 \
              ) identity ON TRUE \
+             LEFT JOIN user_contact_emails contact_email ON contact_email.user_id = users.id \
              LEFT JOIN memberships ON memberships.user_id = users.id \
                  AND memberships.workspace_id = workspaces.id \
              LEFT JOIN user_preferences preferences ON preferences.user_id = users.id \
@@ -215,6 +226,36 @@ impl RequestAuthServices {
             quotas: QuotaSnapshot {
                 max_active_strategies,
             },
+        })
+    }
+
+    pub async fn load_account_security(
+        &self,
+        user_id: crate::tenancy::UserId,
+        request_id: &str,
+    ) -> Result<AccountSecurity, ApiError> {
+        let credentials = sqlx::query_as::<_, (String, bool)>(
+            "SELECT username, must_change_password FROM local_credentials WHERE user_id = $1",
+        )
+        .bind(user_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| upstream_error(request_id))?;
+        let contact = sqlx::query_as::<_, (String, bool)>(
+            "SELECT email, verified FROM user_contact_emails WHERE user_id = $1",
+        )
+        .bind(user_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| upstream_error(request_id))?;
+        let (email, email_verified) = contact
+            .map(|(email, verified)| (Some(email), verified))
+            .unwrap_or((None, false));
+        Ok(AccountSecurity {
+            username: credentials.as_ref().map(|(username, _)| username.clone()),
+            password_change_required: credentials.as_ref().is_some_and(|(_, required)| *required),
+            email,
+            email_verified,
         })
     }
 }

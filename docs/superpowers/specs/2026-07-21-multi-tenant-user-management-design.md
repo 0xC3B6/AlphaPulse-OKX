@@ -18,7 +18,7 @@ Date: 2026-07-21
 
 - 商业形态：先做 B2C 个人订阅，底层保留 workspace 抽象。
 - 内测方式：邀请制，初期免费，由平台管理员人工开通 Beta 权益。
-- 身份方案：托管身份服务提供 OIDC，Rust 后端作为 BFF 管理不透明会话。
+- 当前身份方案：本地用户名/密码，Rust 后端管理不透明会话；OIDC 保留为可选替代模式。
 - 租户模型：每位首版用户创建一个 personal workspace，并成为唯一 owner。
 - 私有数据：模拟账户、策略配置、运行记录、持仓、成交、关注列表和告警规则均归 workspace。
 - 管理边界：平台管理员管理邀请、账户状态、权益和审计，但不能静默查看或修改用户的模拟交易数据，也不能模拟登录为用户。
@@ -38,7 +38,7 @@ Date: 2026-07-21
 
 ## 总体架构
 
-采用“现有模块化单体 + 托管 OIDC + 后端 BFF 会话 + workspace 隔离”的方案。
+采用“现有模块化单体 + 本地账号（可选 OIDC）+ 后端 BFF 会话 + workspace 隔离”的方案。
 
 ```mermaid
 flowchart LR
@@ -58,7 +58,7 @@ flowchart LR
 
 后端继续作为一个可部署单元，内部划分为以下模块：
 
-- Identity & Session：OIDC 回调、用户身份、会话创建和撤销；
+- Identity & Session：本地用户名/密码、可选 OIDC 回调、用户身份、会话创建和撤销；
 - Workspace Context：从会话和成员关系推导当前 workspace；
 - Authorization & Entitlements：角色能力、套餐权益、配额和状态校验；
 - Audit：安全与管理动作的追加式审计；
@@ -84,7 +84,9 @@ flowchart LR
 ### 用户身份域
 
 - `users`：本地用户、状态、展示名和默认语言；
-- `identities`：OIDC `issuer + subject` 唯一映射及邮箱快照；
+- `identities`：可选 OIDC 的 `issuer + subject` 唯一映射及邮箱快照；
+- `local_credentials`：本地用户名、Argon2 密码哈希、首次改密状态和最近登录时间；
+- `user_contact_emails`：用户联系邮箱和验证状态；在邮件验证服务接入前始终为未验证，不能用于找回密码；
 - `user_preferences`：语言、主题、时区等跨设备个人偏好；
 - `user_notification_preferences`：通知渠道、安静时段和投递偏好；
 - `invitations`：邀请哈希、可选邮箱、状态、到期时间和创建者；
@@ -146,7 +148,16 @@ flowchart LR
 3. 邀请 token 不进入应用日志、分析事件或下游 Referer；
 4. 浏览器打开 `/invite/:token` 后，服务端校验并换成短期 pending-invite 状态，再跳转到不含 token 的地址。
 
-### OIDC 登录与开通
+### 当前本地账号登录与开通
+
+1. 部署配置提供一次性的 `admin` 初始密码，数据库中尚无 `admin` 凭据时才创建平台管理员和默认 workspace；
+2. `admin` 第一次登录后显示改密和绑定联系邮箱提醒，改密会撤销旧会话并创建新会话；
+3. 新用户提交有效 `XXXX-XXXX-XXXX-XXXX` 邀请码，自行设置用户名和密码；
+4. 单个 PostgreSQL 事务创建 `user`、`local_credential`、personal `workspace`、owner `membership` 和 Beta 权益，并核销邀请；
+5. 联系邮箱仅作为未验证联系记录保存，当前不发送验证码，也不提供密码找回；
+6. 创建不透明随机会话，明文密码不进入日志、localStorage 或审计元数据。
+
+### 可选 OIDC 登录与开通
 
 1. 后端生成并保存 `state`、`nonce` 和 PKCE verifier；
 2. 浏览器跳转托管身份服务，完成邮箱验证或受支持的社交登录；
@@ -334,7 +345,7 @@ WebSocket 使用同一登录会话：
 
 ### 首次进入流程
 
-1. 接受邀请并完成 OIDC 登录；
+1. 接受邀请并完成本地登录或可选 OIDC 登录；
 2. 确认语言和时区；
 3. 接受当前版本的条款、隐私和模拟交易风险说明；
 4. 初始化 workspace 私有模拟账户和默认策略配置；
@@ -350,7 +361,7 @@ WebSocket 使用同一登录会话：
 - 所有写接口使用 CSRF 和 Origin 校验；
 - 登录、邀请、管理接口和交易写接口分别限速；
 - 设置 CSP、HSTS、frame 限制、MIME 嗅探防护和安全 Referrer Policy；
-- 不在日志中记录会话、OIDC token、邀请 token、CSRF token 或完整敏感请求体；
+- 不在日志中记录会话、OIDC token、密码、邀请 token、CSRF token 或完整敏感请求体；
 - 用户邮箱等个人信息在运行日志和指标标签中最小化；
 - 备份与数据库连接使用加密和最小权限；
 - 管理员敏感动作需要确认、原因和追加式审计；
@@ -429,7 +440,7 @@ WebSocket 使用同一登录会话：
 
 ### 端到端测试
 
-- 邀请有效、过期、重复使用和邮箱不匹配；
+- 邀请有效、过期、重复使用、本地用户名冲突和邮箱未验证状态；
 - 首次登录、重新登录、退出和退出其他设备；
 - 本地最新 `main` 支持的全部 locale 的邀请、登录、设置、错误和管理员页面；
 - 桌面和手机浏览器的导航、表单、表格和确认动作；
@@ -449,7 +460,7 @@ WebSocket 使用同一登录会话：
 
 - 正式迁移框架；
 - TLS 同源入口；
-- 托管 OIDC 与后端会话；
+- 本地账号与后端会话（OIDC 可选）；
 - WorkspaceContext、RLS、capability、entitlement 和 audit；
 - 共享与私有状态拆分。
 

@@ -185,6 +185,33 @@ async fn bootstrap_invitation_is_one_time_hashed_and_bound_to_legacy_claim() -> 
     assert_eq!(stored.3, Some(legacy_workspace_id));
     assert_eq!(stored.4, "pending");
 
+    let member_invitation = strategy_admin(&database_url)
+        .args([
+            "create-invitation",
+            "--expires-at-ms",
+            &expires_at_ms.to_string(),
+        ])
+        .output()?;
+    assert!(
+        member_invitation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&member_invitation.stderr)
+    );
+    let member_token = String::from_utf8(member_invitation.stdout)?
+        .trim()
+        .to_string();
+    let member_stored: (Vec<u8>, Option<Uuid>, bool, Option<Uuid>, String) = sqlx::query_as(
+        "SELECT token_hash, created_by, grant_platform_admin, claim_workspace_id, status \
+         FROM invitations WHERE token_hash = $1",
+    )
+    .bind(Sha256::digest(member_token.as_bytes()).to_vec())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(member_stored.1, None);
+    assert!(!member_stored.2);
+    assert_eq!(member_stored.3, None);
+    assert_eq!(member_stored.4, "pending");
+
     let duplicate = strategy_admin(&database_url)
         .args([
             "create-bootstrap-invitation",

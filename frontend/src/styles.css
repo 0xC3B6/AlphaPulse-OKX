@@ -5554,6 +5554,11 @@ select {
   white-space: nowrap;
 }
 
+.console-account-trigger.needs-attention {
+  border-color: color-mix(in srgb, var(--terminal-amber) 62%, var(--border));
+  color: var(--terminal-amber);
+}
+
 .console-account-popover {
   min-width: 188px;
 }
@@ -5588,6 +5593,7 @@ select {
 }
 
 .invitation-access-page,
+.local-access-page,
 .access-status-page {
   display: grid;
   width: 100%;
@@ -5610,6 +5616,329 @@ select {
   background: color-mix(in srgb, var(--terminal-panel) 94%, transparent);
   box-shadow: 0 24px 80px rgba(0, 0, 0, 0.34);
   padding: 30px;
+}
+
+.local-access-card {
+  display: grid;
+  width: min(100%, 480px);
+  gap: 22px;
+  border: 1px solid color-mix(in srgb, var(--terminal-cyan) 22%, var(--border));
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--terminal-panel) 94%, transparent);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.34);
+  padding: 30px;
+}
+
+.local-access-copy {
+  display: grid;
+  gap: 9px;
+}
+
+.local-access-copy h1 {
+  font-size: clamp(24px, 5vw, 32px);
+  line-height: 1.12;
+}
+
+.local-access-copy p,
+.local-access-copy small {
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.local-access-copy small {
+  color: var(--terminal-amber);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.local-access-badge {
+  display: inline-flex;
+  width: fit-content;
+  border: 1px solid color-mix(in srgb, var(--terminal-cyan) 34%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--terminal-cyan) 10%, transparent);
+  color: var(--terminal-cyan);
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  padding: 5px 8px;
+}
+
+.local-access-form {
+  display: grid;
+  gap: 14px;
+}
+
+.local-access-form label {
+  display: grid;
+  gap: 7px;
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.local-access-form label small {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.local-access-input-wrap {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--app-bg);
+  color: var(--terminal-cyan);
+  padding: 0 12px;
+}
+
+.local-access-input-wrap:focus-within {
+  border-color: var(--terminal-cyan);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--terminal-cyan) 14%, transparent);
+}
+
+.local-access-input-wrap input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  padding: 13px 0;
+}
+
+.local-access-submit {
+  display: inline-flex;
+  min-height: 44px;
+  justify-content: center;
+  gap: 8px;
+  align-items: center;
+  border-color: color-mix(in srgb, var(--terminal-cyan) 58%, transparent);
+  background: var(--terminal-cyan);
+  color: #04212c;
+  font-size: 14px;
+  font-weight: 900;
+}
+
+.local-access-switch {
+  display: flex;
+  gap: 5px;
+  justify-content: center;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.local-access-switch button {
+  border: 0;
+  background: transparent;
+  color: var(--terminal-cyan);
+  font-size: inherit;
+  font-weight: 800;
+  padding: 0;
+}
+
+.account-security-notice {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 0 14px;
+  border: 1px solid color-mix(in srgb, var(--terminal-amber) 45%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--terminal-amber) 8%, var(--terminal-panel));
+  padding: 11px 13px;
+}
+
+.account-security-notice div {
+  display: grid;
+  gap: 3px;
+}
+
+.account-security-notice strong {
+  color: var(--terminal-amber);
+  font-size: 12px;
+}
+
+.account-security-notice span {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.account-security-notice button {
+  flex: 0 0 auto;
+  border-color: color-mix(in srgb, var(--terminal-amber) 48%, var(--border));
+  color: var(--terminal-amber);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.account-security-backdrop {
+  position: fixed;
+  z-index: 30;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  background: rgba(2, 9, 18, 0.7);
+  backdrop-filter: blur(8px);
+  padding: 24px;
+}
+
+.account-security-modal {
+  display: grid;
+  width: min(100%, 560px);
+  max-height: min(760px, 100%);
+  gap: 18px;
+  overflow: auto;
+  border: 1px solid color-mix(in srgb, var(--terminal-cyan) 25%, var(--border));
+  border-radius: 16px;
+  background: var(--terminal-panel);
+  box-shadow: 0 28px 90px rgba(0, 0, 0, 0.48);
+  padding: 22px;
+}
+
+.account-security-modal > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.account-security-modal > header > div:first-child {
+  display: flex;
+  gap: 10px;
+}
+
+.account-security-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--terminal-amber) 45%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--terminal-amber) 10%, transparent);
+  color: var(--terminal-amber);
+}
+
+.account-security-modal h2,
+.account-security-modal h3 {
+  margin: 0;
+  color: var(--text-primary);
+}
+
+.account-security-modal h2 {
+  font-size: 18px;
+}
+
+.account-security-modal h3 {
+  font-size: 13px;
+}
+
+.account-security-modal header p {
+  margin: 5px 0 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.account-security-close {
+  min-width: auto;
+  padding: 7px;
+}
+
+.account-security-identity {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--app-bg);
+  padding: 10px 12px;
+}
+
+.account-security-identity span {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.account-security-identity strong {
+  color: var(--terminal-cyan);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+}
+
+.account-security-form {
+  display: grid;
+  gap: 11px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 16px;
+}
+
+.account-security-form label {
+  display: grid;
+  gap: 6px;
+  color: var(--text-soft);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.account-security-form label > div {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--app-bg);
+  color: var(--terminal-cyan);
+  padding: 0 10px;
+}
+
+.account-security-form label > div:focus-within {
+  border-color: var(--terminal-cyan);
+}
+
+.account-security-form input {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  padding: 10px 0;
+}
+
+.account-security-form small {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.account-security-form > button {
+  justify-self: start;
+  border-color: color-mix(in srgb, var(--terminal-cyan) 45%, var(--border));
+  color: var(--terminal-cyan);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.account-security-error {
+  margin: 0;
+  color: var(--negative);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.account-security-email-status {
+  margin: 0;
+  color: var(--terminal-amber);
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .invitation-brand {

@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  bindEmail,
+  changePassword,
   fetchAuthStatus,
   fetchBootstrap,
   fetchTradingSettings,
+  loginLocal,
   logout,
+  registerLocal,
   redeemInvitation,
   resolveApiUrl,
   resolveWebSocketUrl,
@@ -47,7 +51,7 @@ describe("production transport URLs", () => {
 
 describe("workspace trading settings", () => {
   it("loads settings with same-origin credentials", async () => {
-    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
       new Response(
         JSON.stringify({
           workspace_id: "workspace-1",
@@ -126,6 +130,17 @@ describe("authentication transport", () => {
     });
   });
 
+  it("recognizes local username/password deployments", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ mode: "local" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    await expect(fetchAuthStatus()).resolves.toEqual({ mode: "local" });
+  });
+
   it("keeps legacy access available when a rolling proxy returns the SPA document", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response("<!doctype html><title>Crypto Radar</title>", {
@@ -169,6 +184,84 @@ describe("authentication transport", () => {
       credentials: "same-origin",
       method: "POST",
       headers: { "X-CSRF-Token": "csrf-token" },
+    });
+  });
+
+  it("submits local login and invitation registration without exposing credentials in URLs", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          account_security: {
+            username: "admin",
+            password_change_required: true,
+            email: null,
+            email_verified: false,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+
+    await loginLocal("admin", "bootstrap-password");
+    await registerLocal("ABCD-EF23-GHJK-LMNP", "member_1", "member-password");
+
+    expect(fetch).toHaveBeenNthCalledWith(1, "/api/auth/login", {
+      credentials: "same-origin",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "admin", password: "bootstrap-password" }),
+    });
+    expect(fetch).toHaveBeenNthCalledWith(2, "/api/auth/register", {
+      credentials: "same-origin",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        invitation_code: "ABCD-EF23-GHJK-LMNP",
+        username: "member_1",
+        password: "member-password",
+      }),
+    });
+  });
+
+  it("uses CSRF-protected account endpoints for password rotation and unverified email binding", async () => {
+    const security = {
+      username: "admin",
+      password_change_required: false,
+      email: "admin@example.test",
+      email_verified: false,
+    };
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify(security), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    await expect(changePassword("old-password", "new-password", "csrf-new")).resolves.toEqual(
+      security,
+    );
+    await expect(bindEmail("admin@example.test", "csrf-new")).resolves.toEqual(security);
+
+    expect(fetch).toHaveBeenNthCalledWith(1, "/api/account/password", {
+      credentials: "same-origin",
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": "csrf-new",
+      },
+      body: JSON.stringify({
+        current_password: "old-password",
+        new_password: "new-password",
+      }),
+    });
+    expect(fetch).toHaveBeenNthCalledWith(2, "/api/account/email", {
+      credentials: "same-origin",
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": "csrf-new",
+      },
+      body: JSON.stringify({ email: "admin@example.test" }),
     });
   });
 

@@ -1,6 +1,7 @@
 import type {
   BackendEvent,
   AuthStatus,
+  AccountSecurity,
   BootstrapResponse,
   BtcMacroSnapshot,
   ChartSnapshot,
@@ -74,6 +75,59 @@ export async function redeemInvitation(invitationCode: string): Promise<{ login_
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ invitation_code: invitationCode }),
+  });
+}
+
+export async function loginLocal(username: string, password: string): Promise<void> {
+  await requestJson<{ account_security: AccountSecurity }>("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export async function registerLocal(
+  invitationCode: string,
+  username: string,
+  password: string,
+): Promise<void> {
+  await requestJson<{ account_security: AccountSecurity }>("/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      invitation_code: invitationCode,
+      username,
+      password,
+    }),
+  });
+}
+
+export async function changePassword(
+  currentPassword: string,
+  newPassword: string,
+  csrfToken: string,
+): Promise<AccountSecurity> {
+  return requestJson<AccountSecurity>("/api/account/password", {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": csrfToken,
+    },
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  });
+}
+
+export async function bindEmail(email: string, csrfToken: string): Promise<AccountSecurity> {
+  return requestJson<AccountSecurity>("/api/account/email", {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": csrfToken,
+    },
+    body: JSON.stringify({ email }),
   });
 }
 
@@ -242,8 +296,9 @@ function isAuthStatus(value: unknown): value is AuthStatus {
   return (
     typeof value === "object" &&
     value !== null &&
-    (value as { mode?: unknown }).mode !== undefined &&
-    ((value as { mode?: unknown }).mode === "disabled" ||
-      (value as { mode?: unknown }).mode === "oidc")
+      (value as { mode?: unknown }).mode !== undefined &&
+      ((value as { mode?: unknown }).mode === "disabled" ||
+      (value as { mode?: unknown }).mode === "oidc" ||
+      (value as { mode?: unknown }).mode === "local")
   );
 }

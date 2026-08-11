@@ -1,6 +1,6 @@
 export type Direction = "long" | "short" | "neutral";
 
-export type AuthenticationMode = "disabled" | "oidc";
+export type AuthenticationMode = "disabled" | "oidc" | "local";
 
 export interface AuthStatus {
   mode: AuthenticationMode;
@@ -22,6 +22,13 @@ export interface BootstrapWorkspace {
   membership_role: "owner" | "admin" | "operator" | "viewer" | null;
 }
 
+export interface AccountSecurity {
+  username: string | null;
+  password_change_required: boolean;
+  email: string | null;
+  email_verified: boolean;
+}
+
 export interface BootstrapResponse {
   user: BootstrapUser;
   workspace: BootstrapWorkspace;
@@ -31,6 +38,7 @@ export interface BootstrapResponse {
     theme: string;
     timezone: string;
   };
+  account_security: AccountSecurity;
   capabilities: string[];
   product_availability: {
     paper_mode: "active" | "close_only" | "read_only" | "unavailable";

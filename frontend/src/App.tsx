@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiRequestError,
+  bindEmail,
+  changePassword,
   closePaperPosition,
   connectEvents,
   fetchAuthStatus,
@@ -8,13 +10,17 @@ import {
   fetchBootstrap,
   fetchSnapshot,
   fetchStrategyRuns,
+  loginLocal,
   logout as logoutSession,
   openPaperOrder,
   redeemInvitation,
+  registerLocal,
   resolveApiUrl,
 } from "./api";
+import { AccountSecurityModal } from "./AccountSecurityModal";
 import { ConsoleShell } from "./ConsoleShell";
 import { InvitationAccessPage } from "./InvitationAccessPage";
+import { LocalAccessPage } from "./LocalAccessPage";
 import { MacroPanel } from "./MacroPanel";
 import { MonitorPage } from "./MonitorPage";
 import {
@@ -38,6 +44,8 @@ import {
 } from "./uiFormat";
 import type {
   BackendEvent,
+  AccountSecurity,
+  AuthenticationMode,
   BootstrapResponse,
   BtcMacroSnapshot,
   DashboardSnapshot,
@@ -53,7 +61,8 @@ type AccessState =
   | { kind: "checking" }
   | { kind: "legacy" }
   | { kind: "invitation" }
-  | { bootstrap: BootstrapResponse; kind: "authenticated" }
+  | { kind: "local_access" }
+  | { bootstrap: BootstrapResponse; kind: "authenticated"; mode: AuthenticationMode }
   | { kind: "unavailable"; message: string };
 
 const emptyPaperAccount: PaperAccountSnapshot = {
@@ -93,6 +102,7 @@ export default function App() {
   const [access, setAccess] = useState<AccessState>({ kind: "checking" });
   const [accessAttempt, setAccessAttempt] = useState(0);
   const [logoutBusy, setLogoutBusy] = useState(false);
+  const [securityOpen, setSecurityOpen] = useState(false);
 
   useEffect(() => {
     document.documentElement.dataset.theme = themeMode;
@@ -131,13 +141,14 @@ export default function App() {
             return;
           }
           applyServerPreferences(bootstrap, setLanguage, setThemeMode);
-          setAccess({ bootstrap, kind: "authenticated" });
+          setAccess({ bootstrap, kind: "authenticated", mode: status.mode });
+          setSecurityOpen(bootstrap.account_security.password_change_required);
         } catch (error) {
           if (!active) {
             return;
           }
           if (isAuthRequired(error)) {
-            setAccess({ kind: "invitation" });
+            setAccess({ kind: status.mode === "local" ? "local_access" : "invitation" });
             return;
           }
           setAccess({ kind: "unavailable", message: errorMessage(error) });
@@ -171,6 +182,60 @@ export default function App() {
     window.location.assign(resolveApiUrl("/auth/login"));
   }
 
+  async function restoreLocalSession() {
+    const bootstrap = await fetchBootstrap();
+    applyServerPreferences(bootstrap, setLanguage, setThemeMode);
+    setAccess({ bootstrap, kind: "authenticated", mode: "local" });
+    setSecurityOpen(bootstrap.account_security.password_change_required);
+  }
+
+  async function signInLocally(username: string, password: string) {
+    await loginLocal(username, password);
+    await restoreLocalSession();
+  }
+
+  async function registerLocally(invitationCode: string, username: string, password: string) {
+    await registerLocal(invitationCode, username, password);
+    await restoreLocalSession();
+  }
+
+  function updateAccountSecurity(security: AccountSecurity) {
+    setAccess((current) => {
+      if (current.kind !== "authenticated") {
+        return current;
+      }
+      return {
+        ...current,
+        bootstrap: {
+          ...current.bootstrap,
+          account_security: security,
+          user: {
+            ...current.bootstrap.user,
+            email: security.email ?? current.bootstrap.user.email,
+          },
+        },
+      };
+    });
+    if (!security.password_change_required) {
+      setSecurityOpen(false);
+    }
+  }
+
+  async function updateLocalPassword(currentPassword: string, newPassword: string, csrfToken: string) {
+    const security = await changePassword(currentPassword, newPassword, csrfToken);
+    // Changing a password revokes every old session and sends a new cookie.
+    // Reload bootstrap so later actions (such as email binding or logout) use
+    // the CSRF token attached to that new session.
+    await restoreLocalSession();
+    return security;
+  }
+
+  async function updateLocalEmail(email: string, csrfToken: string) {
+    const security = await bindEmail(email, csrfToken);
+    updateAccountSecurity(security);
+    return security;
+  }
+
   async function logout() {
     if (access.kind !== "authenticated") {
       return;
@@ -178,7 +243,8 @@ export default function App() {
     setLogoutBusy(true);
     try {
       await logoutSession(access.bootstrap.csrf_token);
-      setAccess({ kind: "invitation" });
+      setSecurityOpen(false);
+      setAccess({ kind: access.mode === "local" ? "local_access" : "invitation" });
     } catch (error) {
       setAccess({ kind: "unavailable", message: errorMessage(error) });
     } finally {
@@ -195,6 +261,15 @@ export default function App() {
         language={language}
         onLogin={beginLogin}
         onSubmit={submitInvitation}
+      />
+    );
+  }
+  if (access.kind === "local_access") {
+    return (
+      <LocalAccessPage
+        language={language}
+        onLogin={signInLocally}
+        onRegister={registerLocally}
       />
     );
   }
@@ -218,6 +293,11 @@ export default function App() {
       onLanguageChange={setLanguage}
       onLogout={access.kind === "authenticated" ? logout : undefined}
       onThemeModeChange={setThemeMode}
+      onBindEmail={access.kind === "authenticated" && access.mode === "local" ? updateLocalEmail : undefined}
+      onChangePassword={access.kind === "authenticated" && access.mode === "local" ? updateLocalPassword : undefined}
+      onCloseSecurity={() => setSecurityOpen(false)}
+      onOpenSecurity={() => setSecurityOpen(true)}
+      securityOpen={securityOpen}
       session={access.kind === "authenticated" ? access.bootstrap : null}
       themeMode={themeMode}
     />
@@ -227,17 +307,31 @@ export default function App() {
 function Dashboard({
   language,
   logoutBusy,
+  onBindEmail,
+  onChangePassword,
+  onCloseSecurity,
   onLanguageChange,
   onLogout,
+  onOpenSecurity,
   onThemeModeChange,
+  securityOpen,
   session,
   themeMode,
 }: {
   language: Language;
   logoutBusy: boolean;
+  onBindEmail?: (email: string, csrfToken: string) => Promise<AccountSecurity>;
+  onChangePassword?: (
+    currentPassword: string,
+    newPassword: string,
+    csrfToken: string,
+  ) => Promise<AccountSecurity>;
+  onCloseSecurity: () => void;
   onLanguageChange: (language: Language) => void;
   onLogout?: () => Promise<void>;
+  onOpenSecurity: () => void;
   onThemeModeChange: (themeMode: ThemeMode) => void;
+  securityOpen: boolean;
   session: BootstrapResponse | null;
   themeMode: ThemeMode;
 }) {
@@ -513,6 +607,7 @@ function Dashboard({
   }
 
   return (
+    <>
     <ConsoleShell
       activeSignalCount={terminalOverview.activeSignalCount}
       backendState={backendState}
@@ -522,11 +617,16 @@ function Dashboard({
       notificationPermission={notificationPermission}
       onLanguageChange={onLanguageChange}
       onLogout={onLogout}
+      onOpenAccountSecurity={onOpenSecurity}
       onRequestNotifications={requestNotifications}
       onThemeModeChange={onThemeModeChange}
       onViewModeChange={setViewMode}
       session={session}
       logoutBusy={logoutBusy}
+      securityNeedsAttention={Boolean(
+        session?.account_security.username &&
+          (session.account_security.password_change_required || !session.account_security.email),
+      )}
       positionCount={terminalOverview.positionCount}
       strategyVersion={selectedStrategyPaper.strategy_version}
       streamState={streamState}
@@ -536,6 +636,14 @@ function Dashboard({
       unrealizedPnl={terminalOverview.unrealizedPnl}
       viewMode={viewMode}
     >
+      {session?.account_security.username &&
+      (session.account_security.password_change_required || !session.account_security.email) ? (
+        <AccountSecurityNotice
+          language={language}
+          onOpen={onOpenSecurity}
+          passwordChangeRequired={session.account_security.password_change_required}
+        />
+      ) : null}
       {viewMode === "macro" ? (
         <MacroPanel
           copy={copy}
@@ -608,6 +716,58 @@ function Dashboard({
         />
       ) : null}
     </ConsoleShell>
+      {securityOpen && session?.account_security.username && onBindEmail && onChangePassword ? (
+        <AccountSecurityModal
+          csrfToken={session.csrf_token}
+          language={language}
+          onBindEmail={onBindEmail}
+          onChangePassword={onChangePassword}
+          onClose={onCloseSecurity}
+          security={session.account_security}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function AccountSecurityNotice({
+  language,
+  onOpen,
+  passwordChangeRequired,
+}: {
+  language: Language;
+  onOpen: () => void;
+  passwordChangeRequired: boolean;
+}) {
+  const copy =
+    language === "zh"
+      ? {
+          action: passwordChangeRequired ? "立即修改密码" : "绑定邮箱",
+          body: passwordChangeRequired
+            ? "你仍在使用初始密码，请立即更新。"
+            : "请绑定联系邮箱。邮箱验证暂未启用，不用于密码找回。",
+          title: "需要完善账户安全",
+        }
+      : language === "ja"
+        ? {
+            action: passwordChangeRequired ? "パスワードを変更" : "メールアドレスを登録",
+            body: passwordChangeRequired
+              ? "初期パスワードを使用中です。すぐに更新してください。"
+              : "連絡先メールアドレスを登録してください。メール認証はまだ有効ではありません。",
+            title: "アカウントセキュリティを設定してください",
+          }
+        : {
+            action: passwordChangeRequired ? "Change password" : "Bind email",
+            body: passwordChangeRequired
+              ? "You are still using the bootstrap password. Change it now."
+              : "Bind a contact email. Email verification is not enabled yet.",
+            title: "Complete account security",
+          };
+  return (
+    <section className="account-security-notice" data-testid="account-security-notice">
+      <div><strong>{copy.title}</strong><span>{copy.body}</span></div>
+      <button onClick={onOpen} type="button">{copy.action}</button>
+    </section>
   );
 }
 

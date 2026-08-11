@@ -1,13 +1,20 @@
 use std::sync::Arc;
 
-use axum::{extract::Extension, middleware::from_fn_with_state, routing::get, Json, Router};
+use axum::{
+    extract::{Extension, State},
+    middleware::from_fn_with_state,
+    routing::get,
+    Json, Router,
+};
 use serde::Serialize;
 
 use crate::{
     authorization::{AuthorizationContext, Capability, QuotaSnapshot},
     control_plane::PlatformRole,
     entitlements::{EntitlementSnapshot, EntitlementStatus},
-    http::middleware::{authenticate_request, RequestAuthServices, RequestMetadata},
+    http::middleware::{
+        authenticate_request, AccountSecurity, RequestAuthServices, RequestMetadata,
+    },
     tenancy::MembershipRole,
 };
 
@@ -43,6 +50,7 @@ pub struct BootstrapResponse {
     pub entitlement: EntitlementSnapshot,
     pub quotas: QuotaSnapshot,
     pub preferences: crate::authorization::UserPreferences,
+    pub account_security: AccountSecurity,
     pub csrf_token: String,
     pub product_availability: ProductAvailability,
 }
@@ -50,13 +58,18 @@ pub struct BootstrapResponse {
 pub fn router(services: Arc<RequestAuthServices>) -> Router {
     Router::new()
         .route("/api/bootstrap", get(bootstrap))
+        .with_state(services.clone())
         .route_layer(from_fn_with_state(services, authenticate_request))
 }
 
 async fn bootstrap(
+    State(services): State<Arc<RequestAuthServices>>,
     Extension(context): Extension<AuthorizationContext>,
     Extension(metadata): Extension<RequestMetadata>,
-) -> Json<BootstrapResponse> {
+) -> Result<Json<BootstrapResponse>, crate::http::errors::ApiError> {
+    let account_security = services
+        .load_account_security(context.user.id, &metadata.request_id)
+        .await?;
     let capabilities = context.effective_capabilities();
     let product_availability = ProductAvailability {
         paper_mode: match (
@@ -87,7 +100,7 @@ async fn bootstrap(
         workspace_suspended: context.workspace.status
             == crate::control_plane::WorkspaceStatus::Suspended,
     };
-    Json(BootstrapResponse {
+    Ok(Json(BootstrapResponse {
         user: context.user.clone(),
         workspace: context.workspace.clone(),
         membership: context
@@ -99,7 +112,8 @@ async fn bootstrap(
         entitlement: context.entitlements.clone(),
         quotas: context.quotas.clone(),
         preferences: context.preferences.clone(),
+        account_security,
         csrf_token: metadata.csrf_token,
         product_availability,
-    })
+    }))
 }

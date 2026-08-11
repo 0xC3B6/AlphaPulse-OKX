@@ -25,7 +25,7 @@ AlphaPulse-OKX 通过 OKX 公开行情数据构建本地实时雷达，覆盖 US
 | Paper trade | Local paper trading with orders, positions, equity, realized PnL, unrealized PnL, fees, and position history. | 本地纸面交易，支持订单、持仓、权益、已实现/未实现盈亏、手续费和历史仓位。 |
 | Review | Review page for equity curve, trade history, performance metrics, and strategy-version comparison. | Review 页用于权益曲线、交易历史、绩效指标和策略版本对比。 |
 | UI | Light, Dark, and System themes, plus English/Chinese switching through compact controls. | 支持 Light、Dark、System 主题，以及紧凑的中英文切换控件。 |
-| User access | Invite-only onboarding, OIDC session restoration, workspace-scoped paper data, and CSRF logout. | 邀请码准入、OIDC 会话恢复、工作空间级模拟数据与 CSRF 退出登录。 |
+| User access | Local username/password login, invite-only registration, workspace-scoped paper data, and CSRF-protected sessions. | 本地用户名密码登录、邀请码注册、工作空间级模拟数据与 CSRF 保护会话。 |
 
 ## Pages / 页面
 
@@ -47,9 +47,17 @@ AlphaPulse-OKX 通过 OKX 公开行情数据构建本地实时雷达，覆盖 US
 
 ## Invite-only access / 邀请制访问
 
-Development keeps authentication disabled for local radar work. Production uses the `XXXX-XXXX-XXXX-XXXX` invitation entry together with a provider-neutral OIDC login and an opaque, HttpOnly server session. The invitation is needed only for a first-time account; returning users can use the direct login action.
+Development keeps authentication disabled for local radar work. The current production path is local username/password login: deployment config seeds the one-time `admin` bootstrap password, the first login prompts that user to change it, and new users register with a `XXXX-XXXX-XXXX-XXXX` invitation plus their own username/password. OIDC remains an optional alternative mode.
 
-开发环境默认关闭认证，便于本地调试雷达。生产环境使用 `XXXX-XXXX-XXXX-XXXX` 邀请码入口和供应商无关的 OIDC 登录，并采用 HttpOnly 的不透明服务端会话。邀请码只用于首次注册，已有账户可以直接登录。
+开发环境默认关闭认证，便于本地调试雷达。当前生产路径是本地用户名密码登录：部署配置只提供一次性的 `admin` 初始密码，首次登录会提示修改；新用户凭 `XXXX-XXXX-XXXX-XXXX` 邀请码自行设置用户名和密码。OIDC 仍保留为可选替代模式。
+
+Users can bind a contact email after login, but email verification and password recovery are deliberately not enabled yet. The UI marks the address as unverified and does not treat it as a recovery channel.
+
+登录后可以绑定联系邮箱，但当前刻意不启用邮箱验证码或密码找回；界面会明确标记该邮箱为“未验证”，不会把它当成找回凭据。
+
+Local production authentication requires HTTPS and a strong `ALPHAPULSE_BOOTSTRAP_ADMIN_PASSWORD` stored outside the repository. A bare HTTP IP address cannot retain the Secure session cookie and must not be used for this mode.
+
+本地账号的生产认证必须使用 HTTPS，并将高强度 `ALPHAPULSE_BOOTSTRAP_ADMIN_PASSWORD` 保存在仓库外。裸 IP 的 HTTP 页面无法保存 Secure 会话 Cookie，不能用于此模式。
 
 Once authentication is enabled, API and WebSocket requests derive their workspace from the session rather than from a browser-provided workspace ID. Market data stays shared, while paper accounts, strategy runs, and their event streams use the signed-in workspace runtime.
 
@@ -111,8 +119,12 @@ The backend listens on `http://127.0.0.1:8787`.
 | `GET` | `/api/health` | Health check / 健康检查 |
 | `GET` | `/api/auth/status` | Authentication mode for the browser entry / 浏览器入口认证模式 |
 | `GET` | `/api/bootstrap` | Authenticated user, workspace, permissions, and CSRF token / 已登录用户、工作空间、权限与 CSRF 令牌 |
+| `POST` | `/api/auth/login` | Local username/password login / 本地用户名密码登录 |
+| `POST` | `/api/auth/register` | Invite-only local account registration / 邀请码本地账号注册 |
 | `POST` | `/api/auth/invitations/redeem` | Prepare an invitation-backed login / 准备邀请码登录 |
 | `POST` | `/api/auth/logout` | Revoke the current session with CSRF / 通过 CSRF 撤销当前会话 |
+| `PUT` | `/api/account/password` | Rotate local password and session / 修改本地密码并轮换会话 |
+| `PUT` | `/api/account/email` | Bind an unverified contact email / 绑定未验证联系邮箱 |
 | `GET` | `/api/snapshot` | Radar snapshot / 雷达快照 |
 | `GET` | `/api/macro/btc` | BTC macro data / BTC 宏观数据 |
 | `GET` | `/api/symbols/:inst_id/chart?timeframe=m15&limit=180&filled=true` | Symbol chart candles and FVG data / 合约 K 线与 FVG 数据 |

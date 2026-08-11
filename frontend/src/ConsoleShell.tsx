@@ -8,6 +8,7 @@ import {
   LogOut,
   Moon,
   Radio,
+  ShieldCheck,
   Sun,
   SunMoon,
   Target,
@@ -35,6 +36,7 @@ export function ConsoleShell({
   notificationPermission,
   onLanguageChange,
   onLogout,
+  onOpenAccountSecurity,
   onRequestNotifications,
   onThemeModeChange,
   onViewModeChange,
@@ -44,6 +46,7 @@ export function ConsoleShell({
   streamState,
   symbolCount,
   session,
+  securityNeedsAttention,
   tickerSymbols,
   themeMode,
   unrealizedPnl,
@@ -59,6 +62,7 @@ export function ConsoleShell({
   notificationPermission: string;
   onLanguageChange: (language: Language) => void;
   onLogout?: () => Promise<void>;
+  onOpenAccountSecurity: () => void;
   onRequestNotifications: () => void;
   onThemeModeChange: (themeMode: ThemeMode) => void;
   onViewModeChange: (viewMode: ViewMode) => void;
@@ -67,6 +71,7 @@ export function ConsoleShell({
   streamState: "connected" | "idle";
   symbolCount: number;
   session: BootstrapResponse | null;
+  securityNeedsAttention: boolean;
   tickerSymbols: SymbolSnapshot[];
   themeMode: ThemeMode;
   unrealizedPnl: number;
@@ -89,6 +94,7 @@ export function ConsoleShell({
   const ThemeIcon = themeMode === "light" ? Sun : themeMode === "dark" ? Moon : SunMoon;
   const logoutLabel = language === "zh" ? "退出登录" : language === "ja" ? "ログアウト" : "Log out";
   const accountLabel = language === "zh" ? "账户" : language === "ja" ? "アカウント" : "Account";
+  const securityLabel = language === "zh" ? "账户安全" : language === "ja" ? "アカウントセキュリティ" : "Account security";
   const taskItems: Array<{
     icon: LucideIcon;
     label: string;
@@ -247,7 +253,7 @@ export function ConsoleShell({
                 <button
                   aria-haspopup="menu"
                   aria-label={`${accountLabel}: ${session.user.display_name}`}
-                  className="console-menu-trigger console-account-trigger"
+                  className={`console-menu-trigger console-account-trigger ${securityNeedsAttention ? "needs-attention" : ""}`}
                   type="button"
                 >
                   <UserRound aria-hidden="true" size={15} />
@@ -258,6 +264,14 @@ export function ConsoleShell({
                     <strong>{session.user.display_name}</strong>
                     <span>{session.workspace.name}</span>
                   </div>
+                  <button
+                    onClick={onOpenAccountSecurity}
+                    role="menuitem"
+                    type="button"
+                  >
+                    <ShieldCheck aria-hidden="true" size={13} />
+                    {securityLabel}
+                  </button>
                   {onLogout ? (
                     <button
                       disabled={logoutBusy}

@@ -66,6 +66,11 @@ async fn main() -> anyhow::Result<()> {
             let token = create_bootstrap_invitation(&pool, expires_at_ms).await?;
             println!("{token}");
         }
+        Command::CreateInvitation { expires_at_ms } => {
+            let pool = admin_pool(&config).await?;
+            let token = create_invitation(&pool, expires_at_ms).await?;
+            println!("{token}");
+        }
         Command::WorkspaceManifest { output } => {
             let pool = admin_pool(&config).await?;
             export_workspace_manifest(&pool, &output).await?;
@@ -79,6 +84,7 @@ enum Command {
     Backup { output: PathBuf },
     ResetRestoredV3 { backup_manifest: PathBuf },
     CreateBootstrapInvitation { expires_at_ms: i64 },
+    CreateInvitation { expires_at_ms: i64 },
     WorkspaceManifest { output: PathBuf },
 }
 
@@ -99,6 +105,9 @@ fn parse_command(mut args: impl Iterator<Item = String>) -> anyhow::Result<Comma
                 expires_at_ms: value.parse().context("invalid --expires-at-ms")?,
             })
         }
+        ("create-invitation", "--expires-at-ms") => Ok(Command::CreateInvitation {
+            expires_at_ms: value.parse().context("invalid --expires-at-ms")?,
+        }),
         ("workspace-manifest", "--output") => Ok(Command::WorkspaceManifest {
             output: PathBuf::from(value),
         }),
@@ -107,7 +116,7 @@ fn parse_command(mut args: impl Iterator<Item = String>) -> anyhow::Result<Comma
 }
 
 fn usage() -> &'static str {
-    "usage: strategy_admin backup --output <directory> | strategy_admin reset-restored-v3 --backup-manifest <manifest.json> | strategy_admin create-bootstrap-invitation --expires-at-ms <unix-ms> | strategy_admin workspace-manifest --output <manifest.json>"
+    "usage: strategy_admin backup --output <directory> | strategy_admin reset-restored-v3 --backup-manifest <manifest.json> | strategy_admin create-bootstrap-invitation --expires-at-ms <unix-ms> | strategy_admin create-invitation --expires-at-ms <unix-ms> | strategy_admin workspace-manifest --output <manifest.json>"
 }
 
 async fn admin_pool(config: &AppConfig) -> anyhow::Result<PgPool> {
@@ -181,6 +190,29 @@ async fn create_bootstrap_invitation(pool: &PgPool, expires_at_ms: i64) -> anyho
     .execute(&mut *transaction)
     .await?;
     transaction.commit().await?;
+    Ok(invitation_code.as_str().to_string())
+}
+
+async fn create_invitation(pool: &PgPool, expires_at_ms: i64) -> anyhow::Result<String> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    anyhow::ensure!(
+        expires_at_ms > now_ms,
+        "invitation must expire in the future"
+    );
+    let invitation_code = InvitationCode::generate();
+    let digest = InvitationTokenDigest::from_invitation_code(&invitation_code);
+    sqlx::query(
+        "INSERT INTO invitations \
+         (id, token_hash, status, created_by, expires_at_ms, created_at_ms, \
+          claim_workspace_id, grant_platform_admin) \
+         VALUES ($1, $2, 'pending', NULL, $3, $4, NULL, FALSE)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(digest.as_bytes().as_slice())
+    .bind(expires_at_ms)
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
     Ok(invitation_code.as_str().to_string())
 }
 

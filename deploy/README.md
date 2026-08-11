@@ -22,23 +22,25 @@ Deployed layout:
 - Backend service: `alphapulse-okx`
 - Environment file: `/etc/alphapulse-okx.env`
 
-After switching the release symlink, deployment verifies that `/api/snapshot` reports restored v3 and healthy PostgreSQL-backed persistence. A failed verification restores the previous release symlink.
+After switching the release symlink, an authentication-disabled development-style deployment verifies the restored-v3 snapshot and PostgreSQL-backed persistence. An authenticated deployment verifies the public `/api/health` endpoint instead, because `/api/snapshot` is intentionally private. A failed verification restores the previous release symlink.
 
 ## Invite-only authentication
 
-Authentication stays disabled in development so the existing local console remains usable. A production deployment must use the invite-only OIDC flow; it will refuse to start unless all of the following environment variables are configured in `/etc/alphapulse-okx.env`:
+Authentication stays disabled in development so the existing local console remains usable. The current production path is invite-only local accounts. Before deployment, configure the following in `/etc/alphapulse-okx.env` using a real HTTPS domain:
 
 - `ALPHAPULSE_ENV=production`
-- `ALPHAPULSE_AUTH_MODE=oidc`
+- `ALPHAPULSE_AUTH_MODE=local`
 - `ALPHAPULSE_PUBLIC_BASE_URL=https://<your-domain>`
-- `ALPHAPULSE_OIDC_ISSUER=https://<identity-provider>`
-- `ALPHAPULSE_OIDC_CLIENT_ID` and `ALPHAPULSE_OIDC_CLIENT_SECRET`
-- `ALPHAPULSE_OIDC_CALLBACK_URL=https://<your-domain>/auth/callback`
+- `ALPHAPULSE_BOOTSTRAP_ADMIN_PASSWORD=<a unique 12+ character secret>`
 
-The application origin and callback origin must match and both must use HTTPS. Do not enable OIDC against a bare IP over HTTP. Nginx must proxy `/auth/` in addition to `/api/` and `/ws`; the supplied configuration already falls back to the single-page app only after those backend paths.
+The bootstrap secret creates the initial `admin` account only when no local `admin` credential exists. The first login must change that password. Never commit, print in CI output, or paste the bootstrap secret into an issue or chat. The supplied Nginx file proxies application paths, but TLS certificate issuance and domain configuration are an operator prerequisite; do not enable local authentication on a bare IP over HTTP.
 
-When OIDC is enabled, the browser first calls `/api/auth/status`, restores a session through `/api/bootstrap`, and otherwise shows the `XXXX-XXXX-XXXX-XXXX` invitation entry. The invitation exchange creates only an opaque short-lived server-side handle; the raw code is neither put in a URL nor stored in browser storage. Existing users can use `/auth/login` directly.
+The browser first calls `/api/auth/status`, restores an existing session through `/api/bootstrap`, and otherwise shows the local login page. The default user is `admin`; new users enter a `XXXX-XXXX-XXXX-XXXX` invitation and choose their own username and password. Session cookies are opaque, HttpOnly, Secure, and server-managed. Password rotation revokes existing sessions and creates a fresh one.
 
-Generate the one-time initial owner invitation only from the server's administration command and treat the printed code as a secret. It is intentionally not written into configuration, logs, or the repository.
+After login, a user may bind a contact email. Email verification and password recovery are intentionally not enabled yet, so the address remains marked unverified and must not be used as a recovery factor.
+
+OIDC remains available as an alternative `ALPHAPULSE_AUTH_MODE=oidc`; in that case configure the previous OIDC issuer, client, secret, and callback variables with matching HTTPS origins.
+
+Generate each ordinary invitation code only from the server's administration command and treat the printed code as a secret. For example: `strategy_admin create-invitation --expires-at-ms <unix-ms>`. It is intentionally not written into configuration, logs, or the repository. `create-bootstrap-invitation` remains only for the legacy-workspace claim path and is not how ordinary users are invited.
 
 Do not store server passwords, private keys, database credentials, or API keys in the repository.

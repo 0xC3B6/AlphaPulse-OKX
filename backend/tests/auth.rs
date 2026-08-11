@@ -11,6 +11,7 @@ use alphapulse_okx_backend::{
     config::{AppConfig, AuthMode, ConfigError},
     control_plane::{InvitationCode, InvitationTokenDigest},
     http::auth::AuthServices,
+    http::{local_auth::LocalAuthServices, middleware::RequestAuthServices},
     oidc::{
         OidcAuthorization, OidcError, OidcFlowRecord, OidcFlowStore, OidcLoginService,
         OidcProvider, RedisOidcFlowStore, VerifiedIdentity,
@@ -20,7 +21,7 @@ use alphapulse_okx_backend::{
 use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Body},
-    http::{header, Request, StatusCode},
+    http::{header, Method, Request, StatusCode},
     Router,
 };
 use chrono::Utc;
@@ -37,11 +38,11 @@ fn development_keeps_auth_opt_in() {
 }
 
 #[test]
-fn production_refuses_to_start_without_complete_oidc_and_storage_config() {
+fn production_refuses_to_start_without_complete_authentication_and_storage_config() {
     let disabled = AppConfig::from_env_pairs([("ALPHAPULSE_ENV", "production")]);
     assert_eq!(
         disabled.validate(),
-        Err(ConfigError::ProductionRequiresOidc)
+        Err(ConfigError::ProductionRequiresAuthentication)
     );
 
     let missing_redis = production_pairs(&[("ALPHAPULSE_REDIS_URL", "")]);
@@ -63,6 +64,55 @@ fn production_refuses_to_start_without_complete_oidc_and_storage_config() {
     assert_eq!(
         mismatch.validate(),
         Err(ConfigError::CallbackOriginMismatch)
+    );
+}
+
+#[test]
+fn production_accepts_local_password_auth_with_bootstrap_admin_password() {
+    let config = AppConfig::from_env_pairs([
+        ("ALPHAPULSE_ENV", "production"),
+        ("ALPHAPULSE_AUTH_MODE", "local"),
+        ("ALPHAPULSE_PUBLIC_BASE_URL", "https://app.example.test"),
+        (
+            "ALPHAPULSE_DATABASE_URL",
+            "postgres://user:pass@127.0.0.1/app",
+        ),
+        ("ALPHAPULSE_REDIS_URL", "redis://127.0.0.1:6379/0"),
+        (
+            "ALPHAPULSE_BOOTSTRAP_ADMIN_PASSWORD",
+            "test-only-bootstrap-password",
+        ),
+    ]);
+
+    assert_eq!(config.auth_mode, AuthMode::Local);
+    assert_eq!(config.validate(), Ok(()));
+
+    let missing_password = AppConfig::from_env_pairs([
+        ("ALPHAPULSE_ENV", "production"),
+        ("ALPHAPULSE_AUTH_MODE", "local"),
+        ("ALPHAPULSE_PUBLIC_BASE_URL", "https://app.example.test"),
+        (
+            "ALPHAPULSE_DATABASE_URL",
+            "postgres://user:pass@127.0.0.1/app",
+        ),
+        ("ALPHAPULSE_REDIS_URL", "redis://127.0.0.1:6379/0"),
+    ]);
+    assert_eq!(
+        missing_password.validate(),
+        Err(ConfigError::Missing("ALPHAPULSE_BOOTSTRAP_ADMIN_PASSWORD"))
+    );
+
+    let weak_password = AppConfig::from_env_pairs([
+        ("ALPHAPULSE_ENV", "production"),
+        ("ALPHAPULSE_AUTH_MODE", "local"),
+        ("ALPHAPULSE_PUBLIC_BASE_URL", "https://app.example.test"),
+        ("ALPHAPULSE_DATABASE_URL", "postgres://user:pass@127.0.0.1/app"),
+        ("ALPHAPULSE_REDIS_URL", "redis://127.0.0.1:6379/0"),
+        ("ALPHAPULSE_BOOTSTRAP_ADMIN_PASSWORD", "too-short"),
+    ]);
+    assert_eq!(
+        weak_password.validate(),
+        Err(ConfigError::WeakBootstrapAdminPassword)
     );
 }
 
@@ -496,6 +546,214 @@ async fn invite_code_registration_is_one_time_atomic_and_not_email_bound() {
     .is_some());
 }
 
+#[tokio::test]
+#[ignore = "requires docker compose PostgreSQL and Redis"]
+async fn local_admin_password_rotation_email_binding_and_invitation_registration_are_isolated() {
+    let pool = migrated_pool().await;
+    reset_control_plane(&pool).await;
+    let redis = isolated_redis().await;
+    let database_url = std::env::var("ALPHAPULSE_TEST_DATABASE_URL").unwrap();
+    let redis_url = std::env::var("ALPHAPULSE_TEST_REDIS_URL").unwrap();
+    let config = AppConfig::from_env_pairs([
+        ("ALPHAPULSE_ENV", "production"),
+        ("ALPHAPULSE_AUTH_MODE", "local"),
+        ("ALPHAPULSE_PUBLIC_BASE_URL", "https://app.example.test"),
+        ("ALPHAPULSE_DATABASE_URL", database_url.as_str()),
+        ("ALPHAPULSE_REDIS_URL", redis_url.as_str()),
+        (
+            "ALPHAPULSE_BOOTSTRAP_ADMIN_PASSWORD",
+            "bootstrap-password-123",
+        ),
+        ("ALPHAPULSE_SESSION_ABSOLUTE_DAYS", "7"),
+    ]);
+    assert_eq!(config.validate(), Ok(()));
+
+    let services = Arc::new(LocalAuthServices::new(pool.clone(), redis.clone(), &config));
+    services
+        .ensure_bootstrap_admin("bootstrap-password-123")
+        .await
+        .unwrap();
+    let app = local_auth_app(&pool, &redis, &config, services);
+
+    let login = json_request(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        None,
+        serde_json::json!({
+            "username": "ADMIN",
+            "password": "bootstrap-password-123"
+        }),
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let old_cookie = response_cookie(&login, "__Host-alphapulse_session")
+        .expect("local login must set a secure session cookie");
+    assert!(old_cookie.contains("; Secure"));
+    assert!(old_cookie.contains("; HttpOnly"));
+    let old_cookie_pair = old_cookie.split(';').next().unwrap().to_string();
+    let old_token = old_cookie_pair.split_once('=').unwrap().1.to_string();
+    let login_body = to_bytes(login.into_body(), 16 * 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&login_body).unwrap()["account_security"]
+            ["password_change_required"],
+        true
+    );
+
+    let bootstrap = get(&app, "/api/bootstrap", Some(&old_cookie_pair)).await;
+    assert_eq!(bootstrap.status(), StatusCode::OK);
+    let bootstrap_body = to_bytes(bootstrap.into_body(), 16 * 1024).await.unwrap();
+    let bootstrap: serde_json::Value = serde_json::from_slice(&bootstrap_body).unwrap();
+    assert_eq!(bootstrap["account_security"]["username"], "admin");
+    assert_eq!(
+        bootstrap["account_security"]["password_change_required"],
+        true
+    );
+    assert_eq!(bootstrap["csrf_token"], session_store_csrf(&old_token));
+
+    let changed = json_request(
+        &app,
+        Method::PUT,
+        "/api/account/password",
+        Some(&old_cookie_pair),
+        Some(&session_store_csrf(&old_token)),
+        serde_json::json!({
+            "current_password": "bootstrap-password-123",
+            "new_password": "updated-password-456"
+        }),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    let new_cookie = response_cookie(&changed, "__Host-alphapulse_session")
+        .expect("password rotation must issue a fresh session cookie");
+    let new_cookie_pair = new_cookie.split(';').next().unwrap().to_string();
+    let new_token = new_cookie_pair.split_once('=').unwrap().1.to_string();
+    assert_ne!(new_token, old_token);
+    assert_eq!(
+        get(&app, "/api/bootstrap", Some(&old_cookie_pair))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let refreshed_bootstrap = get(&app, "/api/bootstrap", Some(&new_cookie_pair)).await;
+    let refreshed_body = to_bytes(refreshed_bootstrap.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let refreshed: serde_json::Value = serde_json::from_slice(&refreshed_body).unwrap();
+    assert_eq!(
+        refreshed["account_security"]["password_change_required"],
+        false
+    );
+    assert_eq!(refreshed["csrf_token"], session_store_csrf(&new_token));
+
+    let bound_email = json_request(
+        &app,
+        Method::PUT,
+        "/api/account/email",
+        Some(&new_cookie_pair),
+        Some(&session_store_csrf(&new_token)),
+        serde_json::json!({ "email": "Admin@Example.Test" }),
+    )
+    .await;
+    assert_eq!(bound_email.status(), StatusCode::OK);
+    let bound_email_body = to_bytes(bound_email.into_body(), 16 * 1024).await.unwrap();
+    let bound_email: serde_json::Value = serde_json::from_slice(&bound_email_body).unwrap();
+    assert_eq!(bound_email["email"], "admin@example.test");
+    assert_eq!(bound_email["email_verified"], false);
+
+    let invitation_code = "ABCD-EF23-GHJK-LMNP";
+    let invitation_id = insert_invitation(
+        &pool,
+        invitation_code,
+        None,
+        "pending",
+        Utc::now().timestamp_millis() - 1_000,
+        Utc::now().timestamp_millis() + 60_000,
+    )
+    .await;
+    let registered = json_request(
+        &app,
+        Method::POST,
+        "/api/auth/register",
+        None,
+        None,
+        serde_json::json!({
+            "invitation_code": invitation_code,
+            "username": "member_1",
+            "password": "member-password-123"
+        }),
+    )
+    .await;
+    assert_eq!(registered.status(), StatusCode::CREATED);
+    let registration_body = to_bytes(registered.into_body(), 16 * 1024).await.unwrap();
+    let registration: serde_json::Value = serde_json::from_slice(&registration_body).unwrap();
+    assert_eq!(registration["account_security"]["username"], "member_1");
+    assert_eq!(
+        registration["account_security"]["password_change_required"],
+        false
+    );
+    assert_eq!(
+        json_request(
+            &app,
+            Method::POST,
+            "/api/auth/register",
+            None,
+            None,
+            serde_json::json!({
+                "invitation_code": invitation_code,
+                "username": "member_2",
+                "password": "member-password-123"
+            }),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM invitations WHERE id = $1")
+            .bind(invitation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "accepted"
+    );
+
+    let audit_actions = sqlx::query_scalar::<_, String>(
+        "SELECT action FROM audit_events ORDER BY created_at_ms, action",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for action in [
+        "auth.bootstrap_admin.created",
+        "auth.login",
+        "account.password.changed",
+        "account.email.bound_unverified",
+        "auth.invitation.register",
+    ] {
+        assert!(
+            audit_actions.contains(&action.to_string()),
+            "missing {action}"
+        );
+    }
+}
+
+fn local_auth_app(
+    pool: &sqlx::PgPool,
+    redis: &redis::Client,
+    config: &AppConfig,
+    services: Arc<LocalAuthServices>,
+) -> Router {
+    let requests = Arc::new(RequestAuthServices::new(
+        pool.clone(),
+        redis.clone(),
+        config,
+    ));
+    alphapulse_okx_backend::http::local_auth::router(services, requests.clone())
+        .merge(alphapulse_okx_backend::http::bootstrap::router(requests))
+}
+
 fn auth_app(
     pool: &sqlx::PgPool,
     redis: &redis::Client,
@@ -619,6 +877,31 @@ async fn post(
     }
     app.clone()
         .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn json_request(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    csrf: Option<&str>,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("x-request-id", "auth-test-request");
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    if let Some(csrf) = csrf {
+        request = request.header("x-csrf-token", csrf);
+    }
+    app.clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
         .await
         .unwrap()
 }

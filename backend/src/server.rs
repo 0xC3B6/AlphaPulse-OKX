@@ -21,9 +21,10 @@ use crate::{
     auto_strategy::AutoStrategyConfig,
     config::{AppConfig, AuthMode},
     domain::{ChartSnapshot, Timeframe},
-    http::auth::AuthServices,
     http::{
+        auth::AuthServices,
         errors::{ApiError as AuthApiError, ApiErrorCode},
+        local_auth::LocalAuthServices,
         middleware::{authenticate_request, RequestAuthServices, RequestMetadata},
     },
     indicators::{fvg::detect_fvgs, patterns::detect_patterns},
@@ -49,7 +50,7 @@ const SESSION_EXECUTION_GUARD_BUILD_ID: &str = "session-execution-guard-shadow-v
 struct AppCtx {
     state: RadarState,
     workspace_runtimes: Option<WorkspaceRuntimeRegistry>,
-    auth_enabled: bool,
+    auth_mode: AuthStatusMode,
     rest: OkxRestClient,
     valuation: CoinglassValuationClient,
     macro_cache: Arc<Mutex<macro_cycle::BtcMacroSnapshotCache>>,
@@ -57,7 +58,8 @@ struct AppCtx {
 
 #[derive(Clone)]
 struct AuthRuntime {
-    routes: Arc<AuthServices>,
+    router: Router,
+    mode: AuthStatusMode,
     requests: Arc<RequestAuthServices>,
     trading_settings: TradingSettingsRepository,
 }
@@ -72,11 +74,14 @@ fn build_router_with_auth(
     workspace_runtimes: Option<WorkspaceRuntimeRegistry>,
     auth: Option<AuthRuntime>,
 ) -> Router {
-    let auth_enabled = auth.is_some();
+    let auth_mode = auth
+        .as_ref()
+        .map(|runtime| runtime.mode)
+        .unwrap_or(AuthStatusMode::Disabled);
     let ctx = AppCtx {
         state,
         workspace_runtimes,
-        auth_enabled,
+        auth_mode,
         rest: OkxRestClient::new(),
         valuation: CoinglassValuationClient::new(config.coinglass_api_key.clone()),
         macro_cache: Arc::new(Mutex::new(macro_cycle::BtcMacroSnapshotCache::new(
@@ -105,16 +110,19 @@ fn build_router_with_auth(
         .route("/api/auth/status", get(auth_status))
         .with_state(ctx);
     if let Some(auth) = auth {
+        let AuthRuntime {
+            router: auth_router,
+            requests,
+            trading_settings,
+            ..
+        } = auth;
         router
-            .merge(core.route_layer(from_fn_with_state(
-                auth.requests.clone(),
-                authenticate_request,
-            )))
-            .merge(crate::http::auth::router(auth.routes))
-            .merge(crate::http::bootstrap::router(auth.requests.clone()))
+            .merge(core.route_layer(from_fn_with_state(requests.clone(), authenticate_request)))
+            .merge(auth_router)
+            .merge(crate::http::bootstrap::router(requests.clone()))
             .merge(crate::http::trading_settings::protected_router(
-                auth.trading_settings,
-                auth.requests,
+                trading_settings,
+                requests,
             ))
             .layer(CorsLayer::permissive())
             .layer(TraceLayer::new_for_http())
@@ -147,32 +155,56 @@ pub async fn serve(config: AppConfig) -> anyhow::Result<()> {
 }
 
 async fn initialize_auth(config: &AppConfig) -> anyhow::Result<Option<AuthRuntime>> {
-    if config.auth_mode != AuthMode::Oidc {
+    if config.auth_mode == AuthMode::Disabled {
         return Ok(None);
     }
-    let provider = Arc::new(DiscoveryOidcProvider::discover(config).await?);
     let redis_url = config
         .redis_url
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("OIDC authentication requires Redis"))?;
+        .ok_or_else(|| anyhow::anyhow!("authentication requires Redis"))?;
     let redis = redis::Client::open(redis_url)?;
-    let flow_store = Arc::new(RedisOidcFlowStore::new(redis.clone(), "ap:auth"));
-    let login = Arc::new(OidcLoginService::new(provider, flow_store, 10 * 60 * 1_000));
     let database_url = config
         .database_url
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("OIDC authentication requires PostgreSQL"))?;
+        .ok_or_else(|| anyhow::anyhow!("authentication requires PostgreSQL"))?;
     let pool = sqlx::PgPool::connect(database_url).await?;
-    Ok(Some(AuthRuntime {
-        routes: Arc::new(AuthServices::new(
-            pool.clone(),
-            redis.clone(),
-            login,
-            config,
-        )),
-        requests: Arc::new(RequestAuthServices::new(pool.clone(), redis, config)),
-        trading_settings: TradingSettingsRepository::new(pool),
-    }))
+    let requests = Arc::new(RequestAuthServices::new(
+        pool.clone(),
+        redis.clone(),
+        config,
+    ));
+    let trading_settings = TradingSettingsRepository::new(pool.clone());
+    match config.auth_mode {
+        AuthMode::Oidc => {
+            let provider = Arc::new(DiscoveryOidcProvider::discover(config).await?);
+            let flow_store = Arc::new(RedisOidcFlowStore::new(redis.clone(), "ap:auth"));
+            let login = Arc::new(OidcLoginService::new(provider, flow_store, 10 * 60 * 1_000));
+            let services = Arc::new(AuthServices::new(pool, redis, login, config));
+            Ok(Some(AuthRuntime {
+                router: crate::http::auth::router(services),
+                mode: AuthStatusMode::Oidc,
+                requests,
+                trading_settings,
+            }))
+        }
+        AuthMode::Local => {
+            let bootstrap_password =
+                config.bootstrap_admin_password.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "local authentication requires ALPHAPULSE_BOOTSTRAP_ADMIN_PASSWORD"
+                    )
+                })?;
+            let services = Arc::new(LocalAuthServices::new(pool, redis, config));
+            services.ensure_bootstrap_admin(bootstrap_password).await?;
+            Ok(Some(AuthRuntime {
+                router: crate::http::local_auth::router(services, requests.clone()),
+                mode: AuthStatusMode::Local,
+                requests,
+                trading_settings,
+            }))
+        }
+        AuthMode::Disabled => Ok(None),
+    }
 }
 
 pub async fn initialize_state(config: &AppConfig) -> anyhow::Result<RadarState> {
@@ -193,11 +225,12 @@ async fn health() -> &'static str {
     "ok"
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum AuthStatusMode {
     Disabled,
     Oidc,
+    Local,
 }
 
 #[derive(Debug, Serialize)]
@@ -207,11 +240,7 @@ struct AuthStatusResponse {
 
 async fn auth_status(State(ctx): State<AppCtx>) -> Json<AuthStatusResponse> {
     Json(AuthStatusResponse {
-        mode: if ctx.auth_enabled {
-            AuthStatusMode::Oidc
-        } else {
-            AuthStatusMode::Disabled
-        },
+        mode: ctx.auth_mode,
     })
 }
 
@@ -508,7 +537,7 @@ fn authorize_core_request(
     workspace: Option<Extension<WorkspaceContext>>,
     metadata: Option<Extension<RequestMetadata>>,
 ) -> Result<Option<WorkspaceContext>, CoreApiError> {
-    if !ctx.auth_enabled {
+    if ctx.auth_mode == AuthStatusMode::Disabled {
         return Ok(None);
     }
 
