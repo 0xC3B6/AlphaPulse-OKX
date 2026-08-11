@@ -22,6 +22,7 @@ use crate::{
     config::{AppConfig, AuthMode},
     domain::{ChartSnapshot, Timeframe},
     http::{
+        admin::AdminServices,
         auth::AuthServices,
         errors::{ApiError as AuthApiError, ApiErrorCode},
         local_auth::LocalAuthServices,
@@ -58,6 +59,7 @@ struct AppCtx {
 
 #[derive(Clone)]
 struct AuthRuntime {
+    admin: Arc<AdminServices>,
     router: Router,
     mode: AuthStatusMode,
     requests: Arc<RequestAuthServices>,
@@ -111,6 +113,7 @@ fn build_router_with_auth(
         .with_state(ctx);
     if let Some(auth) = auth {
         let AuthRuntime {
+            admin,
             router: auth_router,
             requests,
             trading_settings,
@@ -122,8 +125,9 @@ fn build_router_with_auth(
             .merge(crate::http::bootstrap::router(requests.clone()))
             .merge(crate::http::trading_settings::protected_router(
                 trading_settings,
-                requests,
+                requests.clone(),
             ))
+            .merge(crate::http::admin::protected_router(admin, requests))
             .layer(CorsLayer::permissive())
             .layer(TraceLayer::new_for_http())
     } else {
@@ -174,6 +178,7 @@ async fn initialize_auth(config: &AppConfig) -> anyhow::Result<Option<AuthRuntim
         config,
     ));
     let trading_settings = TradingSettingsRepository::new(pool.clone());
+    let admin = Arc::new(AdminServices::new(pool.clone()));
     match config.auth_mode {
         AuthMode::Oidc => {
             let provider = Arc::new(DiscoveryOidcProvider::discover(config).await?);
@@ -181,6 +186,7 @@ async fn initialize_auth(config: &AppConfig) -> anyhow::Result<Option<AuthRuntim
             let login = Arc::new(OidcLoginService::new(provider, flow_store, 10 * 60 * 1_000));
             let services = Arc::new(AuthServices::new(pool, redis, login, config));
             Ok(Some(AuthRuntime {
+                admin,
                 router: crate::http::auth::router(services),
                 mode: AuthStatusMode::Oidc,
                 requests,
@@ -197,6 +203,7 @@ async fn initialize_auth(config: &AppConfig) -> anyhow::Result<Option<AuthRuntim
             let services = Arc::new(LocalAuthServices::new(pool, redis, config));
             services.ensure_bootstrap_admin(bootstrap_password).await?;
             Ok(Some(AuthRuntime {
+                admin,
                 router: crate::http::local_auth::router(services, requests.clone()),
                 mode: AuthStatusMode::Local,
                 requests,

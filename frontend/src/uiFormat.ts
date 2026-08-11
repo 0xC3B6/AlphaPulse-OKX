@@ -3,7 +3,7 @@ import type { MacroRegime, PaperAccountSnapshot, Score, SymbolSnapshot } from ".
 
 export type Filter = "all" | "trend" | "range" | "hot" | "fixed" | "positions";
 export type ThemeMode = "light" | "dark" | "system";
-export type ViewMode = "monitor" | "trade" | "review" | "macro" | "strategy";
+export type ViewMode = "monitor" | "trade" | "review" | "macro" | "strategy" | "admin";
 
 export function matchesFilter(
   symbol: SymbolSnapshot,

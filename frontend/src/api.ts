@@ -1,5 +1,8 @@
 import type {
   BackendEvent,
+  AdminInvitationCreated,
+  AdminInvitationSummary,
+  AdminUserSummary,
   AuthStatus,
   AccountSecurity,
   BootstrapResponse,
@@ -128,6 +131,28 @@ export async function bindEmail(email: string, csrfToken: string): Promise<Accou
       "X-CSRF-Token": csrfToken,
     },
     body: JSON.stringify({ email }),
+  });
+}
+
+export async function fetchAdminUsers(): Promise<AdminUserSummary[]> {
+  return requestJson<AdminUserSummary[]>("/api/admin/users");
+}
+
+export async function fetchAdminInvitations(): Promise<AdminInvitationSummary[]> {
+  return requestJson<AdminInvitationSummary[]>("/api/admin/invitations");
+}
+
+export async function createAdminInvitation(
+  expiresInDays: number,
+  csrfToken: string,
+): Promise<AdminInvitationCreated> {
+  return requestJson<AdminInvitationCreated>("/api/admin/invitations", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": csrfToken,
+    },
+    body: JSON.stringify({ expires_in_days: expiresInDays }),
   });
 }
 

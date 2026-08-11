@@ -40,12 +40,37 @@ export interface BootstrapResponse {
   };
   account_security: AccountSecurity;
   capabilities: string[];
+  platform_roles?: Array<"platform_admin" | "audit_reader">;
   product_availability: {
     paper_mode: "active" | "close_only" | "read_only" | "unavailable";
     strategy_actions_enabled: boolean;
     alerts_enabled: boolean;
     workspace_suspended: boolean;
   };
+}
+
+export interface AdminUserSummary {
+  id: string;
+  display_name: string;
+  status: "active" | "suspended" | "deleted";
+  created_at_ms: number;
+  username: string | null;
+  last_login_at_ms: number | null;
+  email_bound: boolean;
+  email_verified: boolean;
+}
+
+export interface AdminInvitationSummary {
+  id: string;
+  status: "pending" | "accepted" | "revoked" | "expired";
+  expires_at_ms: number;
+  created_at_ms: number;
+  consumed_at_ms: number | null;
+}
+
+export interface AdminInvitationCreated {
+  code: string;
+  invitation: AdminInvitationSummary;
 }
 
 export type MacroRegime =

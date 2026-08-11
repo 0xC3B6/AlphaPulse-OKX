@@ -14,6 +14,7 @@ import {
   Target,
   TrendingUp,
   UserRound,
+  UsersRound,
   type LucideIcon,
 } from "lucide-react";
 import type { Copy, Language } from "./i18n";
@@ -95,6 +96,7 @@ export function ConsoleShell({
   const logoutLabel = language === "zh" ? "退出登录" : language === "ja" ? "ログアウト" : "Log out";
   const accountLabel = language === "zh" ? "账户" : language === "ja" ? "アカウント" : "Account";
   const securityLabel = language === "zh" ? "账户安全" : language === "ja" ? "アカウントセキュリティ" : "Account security";
+  const isPlatformAdmin = session?.platform_roles?.includes("platform_admin") ?? false;
   const taskItems: Array<{
     icon: LucideIcon;
     label: string;
@@ -138,6 +140,15 @@ export function ConsoleShell({
       value: "review",
     },
   ];
+  if (isPlatformAdmin) {
+    taskItems.push({
+      icon: UsersRound,
+      label: copy.views.admin,
+      legacyLabel: copy.views.admin,
+      sub: language === "zh" ? "邀请码 & 账户目录" : language === "ja" ? "招待コードと一覧" : "Invitations & directory",
+      value: "admin",
+    });
+  }
   const activeTask = taskItems.find((item) => item.value === viewMode) ?? taskItems[0];
   const hotTicker = tickerSymbols[0] ?? null;
   const connectionLabel =

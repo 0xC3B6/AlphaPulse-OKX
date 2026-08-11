@@ -11,7 +11,7 @@ use alphapulse_okx_backend::{
     config::{AppConfig, AuthMode, ConfigError},
     control_plane::{InvitationCode, InvitationTokenDigest},
     http::auth::AuthServices,
-    http::{local_auth::LocalAuthServices, middleware::RequestAuthServices},
+    http::{admin::AdminServices, local_auth::LocalAuthServices, middleware::RequestAuthServices},
     oidc::{
         OidcAuthorization, OidcError, OidcFlowRecord, OidcFlowStore, OidcLoginService,
         OidcProvider, RedisOidcFlowStore, VerifiedIdentity,
@@ -106,7 +106,10 @@ fn production_accepts_local_password_auth_with_bootstrap_admin_password() {
         ("ALPHAPULSE_ENV", "production"),
         ("ALPHAPULSE_AUTH_MODE", "local"),
         ("ALPHAPULSE_PUBLIC_BASE_URL", "https://app.example.test"),
-        ("ALPHAPULSE_DATABASE_URL", "postgres://user:pass@127.0.0.1/app"),
+        (
+            "ALPHAPULSE_DATABASE_URL",
+            "postgres://user:pass@127.0.0.1/app",
+        ),
         ("ALPHAPULSE_REDIS_URL", "redis://127.0.0.1:6379/0"),
         ("ALPHAPULSE_BOOTSTRAP_ADMIN_PASSWORD", "too-short"),
     ]);
@@ -662,6 +665,93 @@ async fn local_admin_password_rotation_email_binding_and_invitation_registration
     assert_eq!(bound_email["email"], "admin@example.test");
     assert_eq!(bound_email["email_verified"], false);
 
+    assert_eq!(
+        json_request(
+            &app,
+            Method::POST,
+            "/api/admin/invitations",
+            Some(&new_cookie_pair),
+            None,
+            serde_json::json!({ "expires_in_days": 7 }),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        json_request(
+            &app,
+            Method::POST,
+            "/api/admin/invitations",
+            Some(&new_cookie_pair),
+            Some(&session_store_csrf(&new_token)),
+            serde_json::json!({ "expires_in_days": 31 }),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let created_invitation = json_request(
+        &app,
+        Method::POST,
+        "/api/admin/invitations",
+        Some(&new_cookie_pair),
+        Some(&session_store_csrf(&new_token)),
+        serde_json::json!({ "expires_in_days": 10 }),
+    )
+    .await;
+    assert_eq!(created_invitation.status(), StatusCode::CREATED);
+    let created_invitation_body = to_bytes(created_invitation.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let created_invitation: serde_json::Value =
+        serde_json::from_slice(&created_invitation_body).unwrap();
+    let created_code = created_invitation["code"].as_str().unwrap();
+    assert!(InvitationCode::parse(created_code).is_ok());
+    assert_eq!(created_invitation["invitation"]["status"], "pending");
+    let created_id =
+        Uuid::parse_str(created_invitation["invitation"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT token_hash FROM invitations WHERE id = $1")
+            .bind(created_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        Sha256::digest(created_code.as_bytes()).to_vec()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<Uuid>>("SELECT created_by FROM invitations WHERE id = $1")
+            .bind(created_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        Some(Uuid::parse_str(refreshed["user"]["id"].as_str().unwrap()).unwrap())
+    );
+
+    let users = get(&app, "/api/admin/users", Some(&new_cookie_pair)).await;
+    assert_eq!(users.status(), StatusCode::OK);
+    let users_body = to_bytes(users.into_body(), 16 * 1024).await.unwrap();
+    let users_text = String::from_utf8(users_body.to_vec()).unwrap();
+    assert!(!users_text.contains("admin@example.test"));
+    let users: serde_json::Value = serde_json::from_str(&users_text).unwrap();
+    assert!(users.as_array().unwrap().iter().any(|user| {
+        user["username"] == "admin"
+            && user["email_bound"] == true
+            && user["email_verified"] == false
+    }));
+
+    let invitations = get(&app, "/api/admin/invitations", Some(&new_cookie_pair)).await;
+    assert_eq!(invitations.status(), StatusCode::OK);
+    let invitations_body = to_bytes(invitations.into_body(), 16 * 1024).await.unwrap();
+    let invitations_text = String::from_utf8(invitations_body.to_vec()).unwrap();
+    assert!(!invitations_text.contains(created_code));
+    assert!(serde_json::from_str::<serde_json::Value>(&invitations_text)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|invitation| invitation["id"] == created_id.to_string()));
+
     let invitation_code = "ABCD-EF23-GHJK-LMNP";
     let invitation_id = insert_invitation(
         &pool,
@@ -686,6 +776,10 @@ async fn local_admin_password_rotation_email_binding_and_invitation_registration
     )
     .await;
     assert_eq!(registered.status(), StatusCode::CREATED);
+    let member_cookie = response_cookie(&registered, "__Host-alphapulse_session")
+        .expect("local registration must create a session");
+    let member_cookie_pair = member_cookie.split(';').next().unwrap().to_string();
+    let member_token = member_cookie_pair.split_once('=').unwrap().1.to_string();
     let registration_body = to_bytes(registered.into_body(), 16 * 1024).await.unwrap();
     let registration: serde_json::Value = serde_json::from_slice(&registration_body).unwrap();
     assert_eq!(registration["account_security"]["username"], "member_1");
@@ -718,6 +812,31 @@ async fn local_admin_password_rotation_email_binding_and_invitation_registration
             .unwrap(),
         "accepted"
     );
+    assert_eq!(
+        get(&app, "/api/admin/users", Some(&member_cookie_pair))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get(&app, "/api/admin/invitations", Some(&member_cookie_pair))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        json_request(
+            &app,
+            Method::POST,
+            "/api/admin/invitations",
+            Some(&member_cookie_pair),
+            Some(&session_store_csrf(&member_token)),
+            serde_json::json!({ "expires_in_days": 7 }),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
 
     let audit_actions = sqlx::query_scalar::<_, String>(
         "SELECT action FROM audit_events ORDER BY created_at_ms, action",
@@ -730,6 +849,7 @@ async fn local_admin_password_rotation_email_binding_and_invitation_registration
         "auth.login",
         "account.password.changed",
         "account.email.bound_unverified",
+        "admin.invitation.created",
         "auth.invitation.register",
     ] {
         assert!(
@@ -751,7 +871,13 @@ fn local_auth_app(
         config,
     ));
     alphapulse_okx_backend::http::local_auth::router(services, requests.clone())
-        .merge(alphapulse_okx_backend::http::bootstrap::router(requests))
+        .merge(alphapulse_okx_backend::http::bootstrap::router(
+            requests.clone(),
+        ))
+        .merge(alphapulse_okx_backend::http::admin::protected_router(
+            Arc::new(AdminServices::new(pool.clone())),
+            requests,
+        ))
 }
 
 fn auth_app(

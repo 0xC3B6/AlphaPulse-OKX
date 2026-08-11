@@ -18,6 +18,7 @@ import {
   resolveApiUrl,
 } from "./api";
 import { AccountSecurityModal } from "./AccountSecurityModal";
+import { AdminUserManagementPage } from "./AdminUserManagementPage";
 import { ConsoleShell } from "./ConsoleShell";
 import { InvitationAccessPage } from "./InvitationAccessPage";
 import { LocalAccessPage } from "./LocalAccessPage";
@@ -688,6 +689,8 @@ function Dashboard({
           selectedStrategyKey={selectedStrategyKey}
           strategyRuns={strategyRuns}
         />
+      ) : viewMode === "admin" && session?.platform_roles?.includes("platform_admin") ? (
+        <AdminUserManagementPage csrfToken={session.csrf_token} language={language} />
       ) : (
         <MonitorPage
           btcSymbol={snapshot.symbols.find((symbol) => symbol.inst_id === "BTC-USDT-SWAP") ?? null}

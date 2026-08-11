@@ -36,6 +36,7 @@ AlphaPulse-OKX 通过 OKX 公开行情数据构建本地实时雷达，覆盖 US
 | Strategy | Signal attribution, pattern statistics, strategy insights, and active/shadow positions. | 信号归因、形态统计、策略洞察、真实纸面仓位和影子仓位。 |
 | Trade | Paper order entry, open positions, and local account state. | 纸面下单、持仓管理和本地账户状态。 |
 | Review | Paper-trade performance, closed positions, equity/PnL curve, and strategy comparison. | 纸面交易表现、已平仓记录、权益/盈亏曲线和策略对比。 |
+| User management | Platform-admin-only invitation creation and account-directory status; it never exposes passwords, email contents, workspaces, or trading data. | 仅平台管理员可用的邀请码创建和账户目录状态；不会暴露密码、邮箱内容、工作空间或交易数据。 |
 
 ## What It Does Not Do / 边界说明
 
@@ -54,6 +55,10 @@ Development keeps authentication disabled for local radar work. The current prod
 Users can bind a contact email after login, but email verification and password recovery are deliberately not enabled yet. The UI marks the address as unverified and does not treat it as a recovery channel.
 
 登录后可以绑定联系邮箱，但当前刻意不启用邮箱验证码或密码找回；界面会明确标记该邮箱为“未验证”，不会把它当成找回凭据。
+
+The `admin` account has a **User management** item after sign-in. It creates ordinary invitation codes with a selected 1–30 day lifetime (7 days by default), reveals each code exactly once, and lists only basic account state. The directory deliberately omits password material, email contents, workspace state, and all paper-trading data.
+
+`admin` 登录后会出现“用户管理”。它可以创建有效期 1–30 天（默认 7 天）的普通邀请码，每个明文邀请码只在创建成功时展示一次；用户目录只显示基础账户状态，刻意不显示密码材料、邮箱内容、工作空间状态或任何模拟交易数据。
 
 Local production authentication requires HTTPS and a strong `ALPHAPULSE_BOOTSTRAP_ADMIN_PASSWORD` stored outside the repository. A bare HTTP IP address cannot retain the Secure session cookie and must not be used for this mode.
 
@@ -125,6 +130,9 @@ The backend listens on `http://127.0.0.1:8787`.
 | `POST` | `/api/auth/logout` | Revoke the current session with CSRF / 通过 CSRF 撤销当前会话 |
 | `PUT` | `/api/account/password` | Rotate local password and session / 修改本地密码并轮换会话 |
 | `PUT` | `/api/account/email` | Bind an unverified contact email / 绑定未验证联系邮箱 |
+| `GET` | `/api/admin/users` | Platform-admin account directory without private data / 仅平台管理员可见的非私密账户目录 |
+| `GET` | `/api/admin/invitations` | Platform-admin invitation status history without raw codes / 仅平台管理员可见的无明文邀请码状态记录 |
+| `POST` | `/api/admin/invitations` | Create and return a one-time raw invitation code with CSRF / 通过 CSRF 创建并一次性返回明文邀请码 |
 | `GET` | `/api/snapshot` | Radar snapshot / 雷达快照 |
 | `GET` | `/api/macro/btc` | BTC macro data / BTC 宏观数据 |
 | `GET` | `/api/symbols/:inst_id/chart?timeframe=m15&limit=180&filled=true` | Symbol chart candles and FVG data / 合约 K 线与 FVG 数据 |

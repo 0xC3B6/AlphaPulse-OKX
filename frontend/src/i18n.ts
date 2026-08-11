@@ -15,6 +15,7 @@ const baseTranslations = {
       taskNavigation: "主导航",
     },
     views: {
+      admin: "用户管理",
       monitor: "监控",
       trade: "交易",
       review: "复盘",
@@ -22,6 +23,7 @@ const baseTranslations = {
       strategy: "策略",
     },
     pageDescriptions: {
+      admin: "邀请码与账户目录状态",
       monitor: "实时雷达、机会筛选和选中合约上下文",
       trade: "全部当前持仓、快速下单和风险占用",
       review: "模拟盘表现、收益曲线和成交记录",
@@ -488,6 +490,7 @@ const baseTranslations = {
       taskNavigation: "primary navigation",
     },
     views: {
+      admin: "User management",
       monitor: "Monitor",
       trade: "Trade",
       review: "Review",
@@ -495,6 +498,7 @@ const baseTranslations = {
       strategy: "Strategy",
     },
     pageDescriptions: {
+      admin: "Invitation codes and account-directory status",
       monitor: "Live radar, opportunity filters, and selected-symbol context",
       trade: "All current positions, quick order, and margin usage",
       review: "Paper performance, PnL curve, and trade records",
@@ -977,6 +981,7 @@ const japanese: Copy = {
     taskNavigation: "メインナビゲーション",
   },
   views: {
+    admin: "ユーザー管理",
     monitor: "監視",
     trade: "取引",
     review: "振り返り",
@@ -984,6 +989,7 @@ const japanese: Copy = {
     strategy: "戦略",
   },
   pageDescriptions: {
+    admin: "招待コードとアカウント一覧の状態",
     monitor: "リアルタイムレーダー、チャンス絞り込み、選択銘柄の詳細",
     trade: "現在の全ポジション、クイック注文、証拠金使用状況",
     review: "ペーパートレード実績、損益曲線、約定履歴",

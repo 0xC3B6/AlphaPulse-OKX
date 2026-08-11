@@ -41,6 +41,6 @@ After login, a user may bind a contact email. Email verification and password re
 
 OIDC remains available as an alternative `ALPHAPULSE_AUTH_MODE=oidc`; in that case configure the previous OIDC issuer, client, secret, and callback variables with matching HTTPS origins.
 
-Generate each ordinary invitation code only from the server's administration command and treat the printed code as a secret. For example: `strategy_admin create-invitation --expires-at-ms <unix-ms>`. It is intentionally not written into configuration, logs, or the repository. `create-bootstrap-invitation` remains only for the legacy-workspace claim path and is not how ordinary users are invited.
+After the initial `admin` sign-in, use **User management** in the console to create ordinary invitation codes. It permits a 1–30 day lifetime (default 7), returns the raw code only once, and records only a hash. Treat that visible code as a secret and send it through a secure channel. `strategy_admin create-invitation --expires-at-ms <unix-ms>` remains an operator break-glass alternative; neither flow writes the raw code to configuration, logs, or the repository. `create-bootstrap-invitation` remains only for the legacy-workspace claim path and is not how ordinary users are invited.
 
 Do not store server passwords, private keys, database credentials, or API keys in the repository.

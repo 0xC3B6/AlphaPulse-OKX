@@ -151,6 +151,39 @@ describe("OIDC access gate", () => {
       headers: { "X-CSRF-Token": "csrf-token" },
     });
   });
+
+  it("shows user management only to a platform administrator", async () => {
+    const adminBootstrap = {
+      ...bootstrap,
+      user: { ...bootstrap.user, display_name: "admin", email: "" },
+      platform_roles: ["platform_admin"],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/auth/status")) {
+          return json({ mode: "local" });
+        }
+        if (url.includes("/api/bootstrap")) {
+          return json(adminBootstrap);
+        }
+        if (url.includes("/api/admin/users") || url.includes("/api/admin/invitations")) {
+          return json([]);
+        }
+        if (url.includes("/api/macro/btc")) {
+          return json(macro);
+        }
+        return json(snapshot);
+      }),
+    );
+
+    render(<App />);
+
+    const management = await screen.findByRole("button", { name: "用户管理" });
+    fireEvent.click(management);
+    expect(await screen.findByTestId("admin-user-management-page")).toBeInTheDocument();
+  });
 });
 
 describe("local account access gate", () => {

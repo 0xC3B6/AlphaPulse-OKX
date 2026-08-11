@@ -3,7 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   bindEmail,
   changePassword,
+  createAdminInvitation,
   fetchAuthStatus,
+  fetchAdminInvitations,
+  fetchAdminUsers,
   fetchBootstrap,
   fetchTradingSettings,
   loginLocal,
@@ -111,6 +114,55 @@ describe("workspace trading settings", () => {
         default_leverage: 12,
         max_open_positions: 3,
       }),
+    });
+  });
+});
+
+describe("platform user administration", () => {
+  it("loads the directory and creates an invitation with CSRF protection", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        code: "ABCD-EF23-GHJK-LMNP",
+        invitation: {
+          id: "11111111-1111-4111-8111-111111111111",
+          status: "pending",
+          expires_at_ms: 2,
+          created_at_ms: 1,
+          consumed_at_ms: null,
+        },
+      }), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      }));
+
+    await expect(fetchAdminUsers()).resolves.toEqual([]);
+    await expect(fetchAdminInvitations()).resolves.toEqual([]);
+    await expect(createAdminInvitation(7, "csrf-token")).resolves.toMatchObject({
+      code: "ABCD-EF23-GHJK-LMNP",
+    });
+
+    expect(fetch).toHaveBeenNthCalledWith(1, "/api/admin/users", {
+      credentials: "same-origin",
+    });
+    expect(fetch).toHaveBeenNthCalledWith(2, "/api/admin/invitations", {
+      credentials: "same-origin",
+    });
+    expect(fetch).toHaveBeenNthCalledWith(3, "/api/admin/invitations", {
+      credentials: "same-origin",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": "csrf-token",
+      },
+      body: JSON.stringify({ expires_in_days: 7 }),
     });
   });
 });
