@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -82,6 +82,7 @@ struct RedeemInvitationRequest {
 
 async fn exchange_invitation(
     State(services): State<Arc<AuthServices>>,
+    headers: HeaderMap,
     Json(request): Json<RedeemInvitationRequest>,
 ) -> Result<Response, AuthHttpError> {
     let now_ms = Utc::now().timestamp_millis();
@@ -95,10 +96,22 @@ async fn exchange_invitation(
         .pending_invites
         .create(invitation_id, now_ms)
         .await?;
-    Ok(redirect_with_cookies(
-        "/auth/login",
-        &[pending_cookie(&services, &handle, 600)],
-    ))
+    let cookies = [pending_cookie(&services, &handle, 600)];
+    if accepts_json(&headers) {
+        return Ok(response_with_cookies(
+            Json(RedeemInvitationResponse {
+                login_path: "/auth/login",
+            })
+            .into_response(),
+            &cookies,
+        ));
+    }
+    Ok(redirect_with_cookies("/auth/login", &cookies))
+}
+
+#[derive(Debug, Serialize)]
+struct RedeemInvitationResponse {
+    login_path: &'static str,
 }
 
 async fn login(
@@ -570,13 +583,27 @@ impl IntoResponse for AuthHttpError {
 }
 
 fn redirect_with_cookies(location: &str, cookies: &[String]) -> Response {
-    let mut response = Redirect::to(location).into_response();
+    response_with_cookies(Redirect::to(location).into_response(), cookies)
+}
+
+fn response_with_cookies(mut response: Response, cookies: &[String]) -> Response {
     for cookie in cookies {
         if let Ok(value) = HeaderValue::from_str(cookie) {
             response.headers_mut().append(header::SET_COOKIE, value);
         }
     }
     response
+}
+
+fn accepts_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|media_type| media_type.trim().starts_with("application/json"))
+        })
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {

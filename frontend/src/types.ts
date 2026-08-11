@@ -1,5 +1,45 @@
 export type Direction = "long" | "short" | "neutral";
 
+export type AuthenticationMode = "disabled" | "oidc";
+
+export interface AuthStatus {
+  mode: AuthenticationMode;
+}
+
+export interface BootstrapUser {
+  id: string;
+  display_name: string;
+  email: string;
+  status: "pending_claim" | "active" | "suspended" | "deleted";
+  suspended_reason: string | null;
+}
+
+export interface BootstrapWorkspace {
+  id: string;
+  name: string;
+  status: "active" | "suspended" | "deleted";
+  suspended_reason: string | null;
+  membership_role: "owner" | "admin" | "operator" | "viewer" | null;
+}
+
+export interface BootstrapResponse {
+  user: BootstrapUser;
+  workspace: BootstrapWorkspace;
+  csrf_token: string;
+  preferences: {
+    locale: string;
+    theme: string;
+    timezone: string;
+  };
+  capabilities: string[];
+  product_availability: {
+    paper_mode: "active" | "close_only" | "read_only" | "unavailable";
+    strategy_actions_enabled: boolean;
+    alerts_enabled: boolean;
+    workspace_suspended: boolean;
+  };
+}
+
 export type MacroRegime =
   | "bull_expansion"
   | "late_cycle_distribution"

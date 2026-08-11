@@ -3,9 +3,10 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Query, State,
+        Extension, Path, Query, State,
     },
     http::StatusCode,
+    middleware::from_fn_with_state,
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -16,11 +17,15 @@ use tokio::sync::Mutex;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use crate::{
+    authorization::{AuthorizationContext, Capability},
     auto_strategy::AutoStrategyConfig,
     config::{AppConfig, AuthMode},
     domain::{ChartSnapshot, Timeframe},
     http::auth::AuthServices,
-    http::middleware::RequestAuthServices,
+    http::{
+        errors::{ApiError as AuthApiError, ApiErrorCode},
+        middleware::{authenticate_request, RequestAuthServices, RequestMetadata},
+    },
     indicators::{fvg::detect_fvgs, patterns::detect_patterns},
     macro_cycle,
     oidc::{DiscoveryOidcProvider, OidcLoginService, RedisOidcFlowStore},
@@ -31,6 +36,7 @@ use crate::{
     runtime,
     state::{BackendEvent, PaperTransitionError, RadarState},
     strategy_identity::{StrategyIdentity, STRATEGY_VERSION_CODE},
+    tenancy::WorkspaceContext,
     trading_settings::TradingSettingsRepository,
     valuation::CoinglassValuationClient,
     workspace_runtime::WorkspaceRuntimeRegistry,
@@ -42,6 +48,8 @@ const SESSION_EXECUTION_GUARD_BUILD_ID: &str = "session-execution-guard-shadow-v
 #[derive(Clone)]
 struct AppCtx {
     state: RadarState,
+    workspace_runtimes: Option<WorkspaceRuntimeRegistry>,
+    auth_enabled: bool,
     rest: OkxRestClient,
     valuation: CoinglassValuationClient,
     macro_cache: Arc<Mutex<macro_cycle::BtcMacroSnapshotCache>>,
@@ -55,24 +63,27 @@ struct AuthRuntime {
 }
 
 pub fn build_router(config: AppConfig, state: RadarState) -> Router {
-    build_router_with_auth(config, state, None)
+    build_router_with_auth(config, state, None, None)
 }
 
 fn build_router_with_auth(
     config: AppConfig,
     state: RadarState,
+    workspace_runtimes: Option<WorkspaceRuntimeRegistry>,
     auth: Option<AuthRuntime>,
 ) -> Router {
+    let auth_enabled = auth.is_some();
     let ctx = AppCtx {
         state,
+        workspace_runtimes,
+        auth_enabled,
         rest: OkxRestClient::new(),
         valuation: CoinglassValuationClient::new(config.coinglass_api_key.clone()),
         macro_cache: Arc::new(Mutex::new(macro_cycle::BtcMacroSnapshotCache::new(
             Duration::from_secs(60),
         ))),
     };
-    let router = Router::new()
-        .route("/api/health", get(health))
+    let core = Router::new()
         .route("/api/snapshot", get(snapshot))
         .route("/api/macro/btc", get(btc_macro))
         .route("/api/symbols/:inst_id/chart", get(symbol_chart))
@@ -88,19 +99,30 @@ fn build_router_with_auth(
             post(close_paper_position),
         )
         .route("/ws", get(ws_handler))
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .with_state(ctx.clone());
+    let router = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/auth/status", get(auth_status))
         .with_state(ctx);
     if let Some(auth) = auth {
         router
+            .merge(core.route_layer(from_fn_with_state(
+                auth.requests.clone(),
+                authenticate_request,
+            )))
             .merge(crate::http::auth::router(auth.routes))
             .merge(crate::http::bootstrap::router(auth.requests.clone()))
             .merge(crate::http::trading_settings::protected_router(
                 auth.trading_settings,
                 auth.requests,
             ))
+            .layer(CorsLayer::permissive())
+            .layer(TraceLayer::new_for_http())
     } else {
         router
+            .merge(core)
+            .layer(CorsLayer::permissive())
+            .layer(TraceLayer::new_for_http())
     }
 }
 
@@ -116,7 +138,7 @@ pub async fn serve(config: AppConfig) -> anyhow::Result<()> {
         }
     });
 
-    let app = build_router_with_auth(config.clone(), state, auth);
+    let app = build_router_with_auth(config.clone(), state, Some(workspace_runtimes), auth);
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("backend listening on http://{}", addr);
@@ -171,11 +193,58 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn snapshot(State(ctx): State<AppCtx>) -> impl IntoResponse {
-    Json(ctx.state.snapshot().await)
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AuthStatusMode {
+    Disabled,
+    Oidc,
 }
 
-async fn btc_macro(State(ctx): State<AppCtx>) -> Result<impl IntoResponse, ApiError> {
+#[derive(Debug, Serialize)]
+struct AuthStatusResponse {
+    mode: AuthStatusMode,
+}
+
+async fn auth_status(State(ctx): State<AppCtx>) -> Json<AuthStatusResponse> {
+    Json(AuthStatusResponse {
+        mode: if ctx.auth_enabled {
+            AuthStatusMode::Oidc
+        } else {
+            AuthStatusMode::Disabled
+        },
+    })
+}
+
+async fn snapshot(
+    State(ctx): State<AppCtx>,
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
+) -> Result<impl IntoResponse, CoreApiError> {
+    let state = workspace_state(
+        &ctx,
+        Capability::MarketRead,
+        authorization,
+        workspace,
+        metadata,
+    )
+    .await?;
+    Ok(Json(state.snapshot().await))
+}
+
+async fn btc_macro(
+    State(ctx): State<AppCtx>,
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
+) -> Result<impl IntoResponse, CoreApiError> {
+    authorize_core_request(
+        &ctx,
+        Capability::MacroRead,
+        authorization,
+        workspace,
+        metadata,
+    )?;
     let now_ms = Utc::now().timestamp_millis();
     if let Some(snapshot) = ctx.macro_cache.lock().await.get(now_ms) {
         return Ok(Json(snapshot));
@@ -183,7 +252,7 @@ async fn btc_macro(State(ctx): State<AppCtx>) -> Result<impl IntoResponse, ApiEr
 
     let snapshot = macro_cycle::fetch_btc_macro_snapshot(&ctx.rest, &ctx.valuation)
         .await
-        .map_err(ApiError::bad_gateway)?;
+        .map_err(CoreApiError::bad_gateway)?;
     ctx.macro_cache.lock().await.store(now_ms, snapshot.clone());
     Ok(Json(snapshot))
 }
@@ -192,18 +261,28 @@ async fn symbol_chart(
     State(ctx): State<AppCtx>,
     Path(inst_id): Path<String>,
     Query(query): Query<ChartQuery>,
-) -> Result<impl IntoResponse, ApiError> {
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
+) -> Result<impl IntoResponse, CoreApiError> {
+    authorize_core_request(
+        &ctx,
+        Capability::MarketRead,
+        authorization,
+        workspace,
+        metadata,
+    )?;
     let timeframe = query.timeframe.unwrap_or(Timeframe::M15);
     let limit = query.limit.unwrap_or(180).clamp(30, 300);
     let candles = ctx
         .rest
         .fetch_candles(&inst_id, timeframe, limit)
         .await
-        .map_err(ApiError::bad_gateway)?;
+        .map_err(CoreApiError::bad_gateway)?;
     let current_price = candles
         .last()
         .map(|candle| candle.close)
-        .ok_or_else(|| ApiError::not_found(format!("no candles for {inst_id}")))?;
+        .ok_or_else(|| CoreApiError::not_found(format!("no candles for {inst_id}")))?;
     let mut fvgs = detect_fvgs(&candles, timeframe, 0.003, current_price);
     if query.filled == Some(false) {
         fvgs.retain(|zone| !zone.filled);
@@ -229,28 +308,64 @@ async fn symbol_chart(
     }))
 }
 
-async fn paper(State(ctx): State<AppCtx>) -> impl IntoResponse {
-    Json(ctx.state.paper_snapshot().await)
+async fn paper(
+    State(ctx): State<AppCtx>,
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
+) -> Result<impl IntoResponse, CoreApiError> {
+    let state = workspace_state(
+        &ctx,
+        Capability::PaperRead,
+        authorization,
+        workspace,
+        metadata,
+    )
+    .await?;
+    Ok(Json(state.paper_snapshot().await))
 }
 
-async fn strategy_runs(State(ctx): State<AppCtx>) -> impl IntoResponse {
-    Json(ctx.state.strategy_run_snapshots().await)
+async fn strategy_runs(
+    State(ctx): State<AppCtx>,
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
+) -> Result<impl IntoResponse, CoreApiError> {
+    let state = workspace_state(
+        &ctx,
+        Capability::StrategyRead,
+        authorization,
+        workspace,
+        metadata,
+    )
+    .await?;
+    Ok(Json(state.strategy_run_snapshots().await))
 }
 
 async fn create_strategy_run(
     State(ctx): State<AppCtx>,
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
     Json(request): Json<CreateStrategyRunRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<impl IntoResponse, CoreApiError> {
+    let state = workspace_state(
+        &ctx,
+        Capability::StrategyRun,
+        authorization,
+        workspace,
+        metadata,
+    )
+    .await?;
     let variant_id = request.variant_id.trim();
     if variant_id != SESSION_EXECUTION_GUARD_VARIANT_ID {
-        return Err(ApiError::bad_request(format!(
+        return Err(CoreApiError::bad_request(format!(
             "unsupported shadow strategy variant: {variant_id}"
         )));
     }
 
     let experiment_key = format!("{STRATEGY_VERSION_CODE}/{variant_id}");
-    if let Some(existing) = ctx
-        .state
+    if let Some(existing) = state
         .strategy_run_snapshots()
         .await
         .into_iter()
@@ -270,8 +385,7 @@ async fn create_strategy_run(
         "{STRATEGY_VERSION_CODE}-session-execution-guard-shadow-{}",
         Utc::now().timestamp_millis()
     );
-    let snapshot = ctx
-        .state
+    let snapshot = state
         .register_shadow_strategy(identity, run_id, config)
         .await?;
     Ok((StatusCode::CREATED, Json(snapshot)))
@@ -281,19 +395,26 @@ async fn strategy_run(
     State(ctx): State<AppCtx>,
     Path(run_id): Path<String>,
     Query(query): Query<StrategyRunQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    let paper = ctx
-        .state
-        .strategy_run_snapshot(&run_id)
-        .await
-        .map_err(|_| {
-            ApiError::not_found(format!(
-                "strategy runtime not found for experiment {} and run {}",
-                query.experiment_key, run_id
-            ))
-        })?;
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
+) -> Result<impl IntoResponse, CoreApiError> {
+    let state = workspace_state(
+        &ctx,
+        Capability::StrategyRead,
+        authorization,
+        workspace,
+        metadata,
+    )
+    .await?;
+    let paper = state.strategy_run_snapshot(&run_id).await.map_err(|_| {
+        CoreApiError::not_found(format!(
+            "strategy runtime not found for experiment {} and run {}",
+            query.experiment_key, run_id
+        ))
+    })?;
     if paper.experiment_key != query.experiment_key {
-        return Err(ApiError::not_found(format!(
+        return Err(CoreApiError::not_found(format!(
             "strategy runtime not found for experiment {} and run {}",
             query.experiment_key, run_id
         )));
@@ -303,22 +424,58 @@ async fn strategy_run(
 
 async fn open_paper_order(
     State(ctx): State<AppCtx>,
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
     Json(order): Json<PaperOrderRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    let paper = ctx.state.open_paper_order(order).await?;
+) -> Result<impl IntoResponse, CoreApiError> {
+    let state = workspace_state(
+        &ctx,
+        Capability::PaperTrade,
+        authorization,
+        workspace,
+        metadata,
+    )
+    .await?;
+    let paper = state.open_paper_order(order).await?;
     Ok(Json(paper))
 }
 
 async fn close_paper_position(
     State(ctx): State<AppCtx>,
     Path(inst_id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    let paper = ctx.state.close_paper_position(&inst_id).await?;
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
+) -> Result<impl IntoResponse, CoreApiError> {
+    let state = workspace_state(
+        &ctx,
+        Capability::PaperRead,
+        authorization,
+        workspace,
+        metadata,
+    )
+    .await?;
+    let paper = state.close_paper_position(&inst_id).await?;
     Ok(Json(paper))
 }
 
-async fn ws_handler(State(ctx): State<AppCtx>, ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| ws_loop(socket, ctx.state))
+async fn ws_handler(
+    State(ctx): State<AppCtx>,
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse, CoreApiError> {
+    let state = workspace_state(
+        &ctx,
+        Capability::PaperRead,
+        authorization,
+        workspace,
+        metadata,
+    )
+    .await?;
+    Ok(ws.on_upgrade(move |socket| ws_loop(socket, state)))
 }
 
 async fn ws_loop(mut socket: WebSocket, state: RadarState) {
@@ -342,6 +499,77 @@ async fn ws_loop(mut socket: WebSocket, state: RadarState) {
             break;
         }
     }
+}
+
+fn authorize_core_request(
+    ctx: &AppCtx,
+    capability: Capability,
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
+) -> Result<Option<WorkspaceContext>, CoreApiError> {
+    if !ctx.auth_enabled {
+        return Ok(None);
+    }
+
+    let request_id = metadata
+        .as_ref()
+        .map(|Extension(metadata)| metadata.request_id.as_str())
+        .unwrap_or("auth-request-context-missing");
+    let authorization = authorization
+        .map(|Extension(authorization)| authorization)
+        .ok_or_else(|| {
+            CoreApiError::auth(AuthApiError::new(ApiErrorCode::AuthRequired, request_id))
+        })?;
+    let workspace = workspace
+        .map(|Extension(workspace)| workspace)
+        .ok_or_else(|| {
+            CoreApiError::auth(AuthApiError::new(
+                ApiErrorCode::WorkspaceForbidden,
+                request_id,
+            ))
+        })?;
+    authorization
+        .authorize(capability, Some(workspace.workspace_id()))
+        .map_err(|failure| {
+            CoreApiError::auth(AuthApiError::from_authorization(failure, request_id))
+        })?;
+    Ok(Some(workspace))
+}
+
+async fn workspace_state(
+    ctx: &AppCtx,
+    capability: Capability,
+    authorization: Option<Extension<AuthorizationContext>>,
+    workspace: Option<Extension<WorkspaceContext>>,
+    metadata: Option<Extension<RequestMetadata>>,
+) -> Result<RadarState, CoreApiError> {
+    let request_id = metadata
+        .as_ref()
+        .map(|Extension(metadata)| metadata.request_id.clone())
+        .unwrap_or_else(|| "auth-request-context-missing".to_string());
+    let Some(workspace) =
+        authorize_core_request(ctx, capability, authorization, workspace, metadata)?
+    else {
+        return Ok(ctx.state.clone());
+    };
+    let runtimes = ctx.workspace_runtimes.as_ref().ok_or_else(|| {
+        CoreApiError::auth(AuthApiError::new(
+            ApiErrorCode::UpstreamUnavailable,
+            request_id.clone(),
+        ))
+    })?;
+    runtimes
+        .get_or_load(workspace.workspace_id())
+        .await
+        .map(|runtime| runtime.state())
+        .map_err(|error| {
+            tracing::error!(?error, workspace_id = %workspace.workspace_id(), "failed to load workspace runtime");
+            CoreApiError::auth(AuthApiError::new(
+                ApiErrorCode::UpstreamUnavailable,
+                request_id,
+            ))
+        })
 }
 
 #[derive(Debug, Serialize)]
@@ -368,35 +596,37 @@ struct CreateStrategyRunRequest {
 }
 
 #[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    message: String,
+enum CoreApiError {
+    Legacy { status: StatusCode, message: String },
+    Auth(AuthApiError),
 }
 
-impl ApiError {
-    fn bad_request(message: String) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message,
+impl CoreApiError {
+    fn legacy(status: StatusCode, message: impl Into<String>) -> Self {
+        Self::Legacy {
+            status,
+            message: message.into(),
         }
+    }
+
+    fn auth(error: AuthApiError) -> Self {
+        Self::Auth(error)
+    }
+
+    fn bad_request(message: String) -> Self {
+        Self::legacy(StatusCode::BAD_REQUEST, message)
     }
 
     fn not_found(message: String) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            message,
-        }
+        Self::legacy(StatusCode::NOT_FOUND, message)
     }
 
     fn bad_gateway(error: anyhow::Error) -> Self {
-        Self {
-            status: StatusCode::BAD_GATEWAY,
-            message: error.to_string(),
-        }
+        Self::legacy(StatusCode::BAD_GATEWAY, error.to_string())
     }
 }
 
-impl From<PaperError> for ApiError {
+impl From<PaperError> for CoreApiError {
     fn from(error: PaperError) -> Self {
         let status = match error {
             PaperError::PriceUnavailable(_) | PaperError::PositionNotFound(_) => {
@@ -410,42 +640,35 @@ impl From<PaperError> for ApiError {
             | PaperError::OppositePosition => StatusCode::BAD_REQUEST,
         };
 
-        Self {
-            status,
-            message: error.to_string(),
-        }
+        Self::legacy(status, error.to_string())
     }
 }
 
-impl From<PaperTransitionError> for ApiError {
+impl From<PaperTransitionError> for CoreApiError {
     fn from(error: PaperTransitionError) -> Self {
         match error {
             PaperTransitionError::Paper(error) => error.into(),
             PaperTransitionError::PersistencePaused(message)
-            | PaperTransitionError::Persistence(message) => Self {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message,
-            },
-            PaperTransitionError::RiskCloseOnly(message) => Self {
-                status: StatusCode::CONFLICT,
-                message,
-            },
-            PaperTransitionError::StrategyRuntime(error) => Self {
-                status: StatusCode::CONFLICT,
-                message: error.to_string(),
-            },
+            | PaperTransitionError::Persistence(message) => {
+                Self::legacy(StatusCode::SERVICE_UNAVAILABLE, message)
+            }
+            PaperTransitionError::RiskCloseOnly(message) => {
+                Self::legacy(StatusCode::CONFLICT, message)
+            }
+            PaperTransitionError::StrategyRuntime(error) => {
+                Self::legacy(StatusCode::CONFLICT, error.to_string())
+            }
         }
     }
 }
 
-impl IntoResponse for ApiError {
+impl IntoResponse for CoreApiError {
     fn into_response(self) -> axum::response::Response {
-        (
-            self.status,
-            Json(ErrorResponse {
-                message: self.message,
-            }),
-        )
-            .into_response()
+        match self {
+            Self::Legacy { status, message } => {
+                (status, Json(ErrorResponse { message })).into_response()
+            }
+            Self::Auth(error) => error.into_response(),
+        }
     }
 }

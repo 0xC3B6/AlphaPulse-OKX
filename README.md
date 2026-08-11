@@ -25,6 +25,7 @@ AlphaPulse-OKX 通过 OKX 公开行情数据构建本地实时雷达，覆盖 US
 | Paper trade | Local paper trading with orders, positions, equity, realized PnL, unrealized PnL, fees, and position history. | 本地纸面交易，支持订单、持仓、权益、已实现/未实现盈亏、手续费和历史仓位。 |
 | Review | Review page for equity curve, trade history, performance metrics, and strategy-version comparison. | Review 页用于权益曲线、交易历史、绩效指标和策略版本对比。 |
 | UI | Light, Dark, and System themes, plus English/Chinese switching through compact controls. | 支持 Light、Dark、System 主题，以及紧凑的中英文切换控件。 |
+| User access | Invite-only onboarding, OIDC session restoration, workspace-scoped paper data, and CSRF logout. | 邀请码准入、OIDC 会话恢复、工作空间级模拟数据与 CSRF 退出登录。 |
 
 ## Pages / 页面
 
@@ -43,6 +44,16 @@ AlphaPulse-OKX 通过 OKX 公开行情数据构建本地实时雷达，覆盖 US
 - It does not place, close, or automate real exchange orders. / 不会真实开仓、平仓或自动交易。
 - It is not financial advice. Signals are for observation and review only. / 不提供投资建议，所有信号仅用于辅助观察和复盘。
 - Paper-trading state is local runtime state, not an exchange-side account. / 纸面交易状态是本地运行态，不是交易所账户状态。
+
+## Invite-only access / 邀请制访问
+
+Development keeps authentication disabled for local radar work. Production uses the `XXXX-XXXX-XXXX-XXXX` invitation entry together with a provider-neutral OIDC login and an opaque, HttpOnly server session. The invitation is needed only for a first-time account; returning users can use the direct login action.
+
+开发环境默认关闭认证，便于本地调试雷达。生产环境使用 `XXXX-XXXX-XXXX-XXXX` 邀请码入口和供应商无关的 OIDC 登录，并采用 HttpOnly 的不透明服务端会话。邀请码只用于首次注册，已有账户可以直接登录。
+
+Once authentication is enabled, API and WebSocket requests derive their workspace from the session rather than from a browser-provided workspace ID. Market data stays shared, while paper accounts, strategy runs, and their event streams use the signed-in workspace runtime.
+
+启用认证后，API 和 WebSocket 会从会话推导工作空间，而不接受浏览器提供的工作空间 ID。行情数据仍共享；模拟账户、策略运行与事件流则绑定到已登录的工作空间运行时。
 
 ## Tech Stack / 技术栈
 
@@ -98,6 +109,10 @@ The backend listens on `http://127.0.0.1:8787`.
 | Method | Endpoint | Purpose / 用途 |
 | --- | --- | --- |
 | `GET` | `/api/health` | Health check / 健康检查 |
+| `GET` | `/api/auth/status` | Authentication mode for the browser entry / 浏览器入口认证模式 |
+| `GET` | `/api/bootstrap` | Authenticated user, workspace, permissions, and CSRF token / 已登录用户、工作空间、权限与 CSRF 令牌 |
+| `POST` | `/api/auth/invitations/redeem` | Prepare an invitation-backed login / 准备邀请码登录 |
+| `POST` | `/api/auth/logout` | Revoke the current session with CSRF / 通过 CSRF 撤销当前会话 |
 | `GET` | `/api/snapshot` | Radar snapshot / 雷达快照 |
 | `GET` | `/api/macro/btc` | BTC macro data / BTC 宏观数据 |
 | `GET` | `/api/symbols/:inst_id/chart?timeframe=m15&limit=180&filled=true` | Symbol chart candles and FVG data / 合约 K 线与 FVG 数据 |

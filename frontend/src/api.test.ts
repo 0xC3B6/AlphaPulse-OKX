@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  fetchAuthStatus,
+  fetchBootstrap,
   fetchTradingSettings,
+  logout,
+  redeemInvitation,
   resolveApiUrl,
   resolveWebSocketUrl,
   updateTradingSettings,
@@ -103,6 +107,89 @@ describe("workspace trading settings", () => {
         default_leverage: 12,
         max_open_positions: 3,
       }),
+    });
+  });
+});
+
+describe("authentication transport", () => {
+  it("loads the public authentication mode before requesting private data", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ mode: "oidc" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    await expect(fetchAuthStatus()).resolves.toEqual({ mode: "oidc" });
+    expect(fetch).toHaveBeenCalledWith("/api/auth/status", {
+      credentials: "same-origin",
+    });
+  });
+
+  it("keeps legacy access available when a rolling proxy returns the SPA document", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("<!doctype html><title>Crypto Radar</title>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      }),
+    );
+
+    await expect(fetchAuthStatus()).resolves.toEqual({ mode: "disabled" });
+  });
+
+  it("prepares an invitation in a same-origin JSON request before redirecting to login", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ login_path: "/auth/login" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    await expect(redeemInvitation("ABCD-EF23-GHJK-LMNP")).resolves.toEqual({
+      login_path: "/auth/login",
+    });
+    expect(fetch).toHaveBeenCalledWith("/api/auth/invitations/redeem", {
+      credentials: "same-origin",
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ invitation_code: "ABCD-EF23-GHJK-LMNP" }),
+    });
+  });
+
+  it("keeps the CSRF token in a request header when logging out", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(null, { status: 204 }),
+    );
+
+    await expect(logout("csrf-token")).resolves.toBeUndefined();
+    expect(fetch).toHaveBeenCalledWith("/api/auth/logout", {
+      credentials: "same-origin",
+      method: "POST",
+      headers: { "X-CSRF-Token": "csrf-token" },
+    });
+  });
+
+  it("preserves the structured authentication failure for the access gate", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "AUTH_REQUIRED",
+            message_key: "errors.authRequired",
+            request_id: "request-1",
+            details: {},
+          },
+        }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      ),
+    );
+
+    await expect(fetchBootstrap()).rejects.toMatchObject({
+      code: "AUTH_REQUIRED",
+      status: 401,
     });
   });
 });

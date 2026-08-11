@@ -5541,6 +5541,295 @@ select {
   font-size: 10px;
 }
 
+.console-account-trigger {
+  max-width: 156px;
+  justify-content: flex-start;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.console-account-trigger span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.console-account-popover {
+  min-width: 188px;
+}
+
+.console-account-summary {
+  display: grid;
+  gap: 3px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 6px 9px 10px;
+}
+
+.console-account-summary strong {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.console-account-summary span {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.console-account-popover button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.invitation-access-page,
+.access-status-page {
+  display: grid;
+  width: 100%;
+  min-height: 100%;
+  place-items: center;
+  overflow: auto;
+  background:
+    radial-gradient(circle at 12% 8%, color-mix(in srgb, var(--terminal-cyan) 14%, transparent), transparent 28rem),
+    radial-gradient(circle at 88% 86%, color-mix(in srgb, var(--terminal-violet) 11%, transparent), transparent 26rem),
+    var(--terminal-bg);
+  padding: 24px;
+}
+
+.invitation-access-card {
+  display: grid;
+  width: min(100%, 480px);
+  gap: 24px;
+  border: 1px solid color-mix(in srgb, var(--terminal-cyan) 22%, var(--border));
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--terminal-panel) 94%, transparent);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.34);
+  padding: 30px;
+}
+
+.invitation-brand {
+  display: inline-flex;
+  gap: 10px;
+  align-items: center;
+  color: var(--text-primary);
+}
+
+.invitation-brand-mark {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--terminal-cyan) 58%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--terminal-cyan) 14%, transparent);
+  color: var(--terminal-cyan);
+}
+
+.invitation-brand > span:last-child {
+  display: grid;
+  gap: 2px;
+  font-size: 13px;
+  letter-spacing: 0.11em;
+}
+
+.invitation-brand small {
+  color: var(--terminal-muted);
+  font-size: 9px;
+  font-weight: 800;
+}
+
+.invitation-copy {
+  display: grid;
+  gap: 10px;
+}
+
+.invitation-badge {
+  display: inline-flex;
+  width: fit-content;
+  gap: 6px;
+  align-items: center;
+  border: 1px solid color-mix(in srgb, var(--terminal-emerald) 34%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--terminal-emerald) 10%, transparent);
+  color: var(--terminal-emerald);
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  padding: 5px 8px;
+}
+
+.invitation-copy h1,
+.access-status-card h1 {
+  font-size: clamp(24px, 5vw, 32px);
+  line-height: 1.12;
+}
+
+.invitation-copy p,
+.invitation-notes p,
+.access-status-card p {
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.invitation-form {
+  display: grid;
+  gap: 16px;
+}
+
+.invitation-form label {
+  display: grid;
+  gap: 8px;
+  color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.invitation-form label small {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.invitation-input-wrap {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--app-bg);
+  color: var(--terminal-cyan);
+  padding: 0 12px;
+}
+
+.invitation-input-wrap:focus-within {
+  border-color: var(--terminal-cyan);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--terminal-cyan) 14%, transparent);
+}
+
+.invitation-input-wrap input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 14px 0;
+}
+
+.invitation-input-wrap input::placeholder {
+  color: var(--text-muted);
+  letter-spacing: 0.05em;
+}
+
+.invitation-submit {
+  display: inline-flex;
+  min-height: 46px;
+  justify-content: center;
+  gap: 8px;
+  align-items: center;
+  border-color: color-mix(in srgb, var(--terminal-cyan) 58%, transparent);
+  background: var(--terminal-cyan);
+  color: #04212c;
+  font-size: 14px;
+  font-weight: 900;
+}
+
+.invitation-submit:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--terminal-cyan) 86%, white);
+}
+
+.invitation-error {
+  margin: -4px 0 0;
+  color: var(--negative);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.invitation-notes {
+  display: grid;
+  gap: 5px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 16px;
+}
+
+.invitation-notes p {
+  font-size: 11px;
+}
+
+.invitation-existing-account {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  margin-top: 5px !important;
+}
+
+.invitation-existing-account button {
+  border: 0;
+  background: transparent;
+  color: var(--terminal-cyan);
+  font-size: 11px;
+  font-weight: 800;
+  padding: 0;
+}
+
+.access-status-card {
+  display: grid;
+  width: min(100%, 400px);
+  gap: 14px;
+  justify-items: center;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--terminal-panel);
+  padding: 30px;
+  text-align: center;
+}
+
+.access-status-card button {
+  margin-top: 4px;
+}
+
+.access-status-pulse {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--terminal-cyan);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--terminal-cyan) 45%, transparent);
+  animation: access-pulse 1.5s ease-out infinite;
+}
+
+.access-status-error {
+  justify-items: start;
+  text-align: left;
+}
+
+.access-status-detail {
+  width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--text-soft) !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px !important;
+}
+
+@keyframes access-pulse {
+  70% {
+    box-shadow: 0 0 0 11px transparent;
+  }
+
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
 @media (max-width: 980px) {
   .console-shell.terminal-shell {
     grid-template-columns: 1fr;
@@ -5565,5 +5854,26 @@ select {
   .figma-detail-column {
     width: auto;
     flex-basis: auto;
+  }
+
+  .console-account-trigger {
+    max-width: 118px;
+  }
+}
+
+@media (max-width: 520px) {
+  .invitation-access-page,
+  .access-status-page {
+    padding: 16px;
+  }
+
+  .invitation-access-card {
+    gap: 20px;
+    border-radius: 14px;
+    padding: 22px;
+  }
+
+  .invitation-input-wrap input {
+    font-size: 14px;
   }
 }

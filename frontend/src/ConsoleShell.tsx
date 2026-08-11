@@ -5,16 +5,18 @@ import {
   BookOpen,
   Bell,
   Languages,
+  LogOut,
   Moon,
   Radio,
   Sun,
   SunMoon,
   Target,
   TrendingUp,
+  UserRound,
   type LucideIcon,
 } from "lucide-react";
 import type { Copy, Language } from "./i18n";
-import type { SymbolSnapshot } from "./types";
+import type { BootstrapResponse, SymbolSnapshot } from "./types";
 import {
   formatPct,
   formatPrice,
@@ -29,8 +31,10 @@ export function ConsoleShell({
   copy,
   language,
   lastScanAt,
+  logoutBusy,
   notificationPermission,
   onLanguageChange,
+  onLogout,
   onRequestNotifications,
   onThemeModeChange,
   onViewModeChange,
@@ -39,6 +43,7 @@ export function ConsoleShell({
   strategyVersion,
   streamState,
   symbolCount,
+  session,
   tickerSymbols,
   themeMode,
   unrealizedPnl,
@@ -50,8 +55,10 @@ export function ConsoleShell({
   copy: Copy;
   language: Language;
   lastScanAt: number | null;
+  logoutBusy: boolean;
   notificationPermission: string;
   onLanguageChange: (language: Language) => void;
+  onLogout?: () => Promise<void>;
   onRequestNotifications: () => void;
   onThemeModeChange: (themeMode: ThemeMode) => void;
   onViewModeChange: (viewMode: ViewMode) => void;
@@ -59,6 +66,7 @@ export function ConsoleShell({
   strategyVersion: string;
   streamState: "connected" | "idle";
   symbolCount: number;
+  session: BootstrapResponse | null;
   tickerSymbols: SymbolSnapshot[];
   themeMode: ThemeMode;
   unrealizedPnl: number;
@@ -79,6 +87,8 @@ export function ConsoleShell({
   const selectedLanguageLabel =
     languageOptions.find(([value]) => value === language)?.[1] ?? "ZH";
   const ThemeIcon = themeMode === "light" ? Sun : themeMode === "dark" ? Moon : SunMoon;
+  const logoutLabel = language === "zh" ? "退出登录" : language === "ja" ? "ログアウト" : "Log out";
+  const accountLabel = language === "zh" ? "账户" : language === "ja" ? "アカウント" : "Account";
   const taskItems: Array<{
     icon: LucideIcon;
     label: string;
@@ -232,6 +242,38 @@ export function ConsoleShell({
             </span>
           </div>
           <div className="console-actions">
+            {session ? (
+              <div className="console-menu console-account-menu">
+                <button
+                  aria-haspopup="menu"
+                  aria-label={`${accountLabel}: ${session.user.display_name}`}
+                  className="console-menu-trigger console-account-trigger"
+                  type="button"
+                >
+                  <UserRound aria-hidden="true" size={15} />
+                  <span>{session.user.display_name}</span>
+                </button>
+                <div className="console-menu-popover console-account-popover" role="menu">
+                  <div className="console-account-summary">
+                    <strong>{session.user.display_name}</strong>
+                    <span>{session.workspace.name}</span>
+                  </div>
+                  {onLogout ? (
+                    <button
+                      disabled={logoutBusy}
+                      onClick={() => {
+                        void onLogout();
+                      }}
+                      role="menuitem"
+                      type="button"
+                    >
+                      <LogOut aria-hidden="true" size={13} />
+                      {logoutLabel}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
             <div className="console-menu">
               <button
                 aria-haspopup="menu"

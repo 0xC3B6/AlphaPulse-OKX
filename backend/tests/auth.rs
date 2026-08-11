@@ -19,7 +19,7 @@ use alphapulse_okx_backend::{
 };
 use async_trait::async_trait;
 use axum::{
-    body::Body,
+    body::{to_bytes, Body},
     http::{header, Request, StatusCode},
     Router,
 };
@@ -307,6 +307,23 @@ async fn invite_code_registration_is_one_time_atomic_and_not_email_bound() {
         now_ms + 60_000,
     )
     .await;
+    let json_invite_response = redeem_invitation_json(&owner_app, invitation_code).await;
+    assert_eq!(json_invite_response.status(), StatusCode::OK);
+    assert!(json_invite_response
+        .headers()
+        .get(header::LOCATION)
+        .is_none());
+    let json_invite_cookie =
+        response_cookie(&json_invite_response, "__Host-alphapulse_pending_invite")
+            .expect("JSON invitation exchange must set an opaque pending cookie");
+    assert!(!json_invite_cookie.contains(invitation_code));
+    let json_invite_body = to_bytes(json_invite_response.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json_invite_body).unwrap(),
+        serde_json::json!({ "login_path": "/auth/login" })
+    );
     let (owner_state, owner_invite_cookie) = begin_invited_login(&owner_app, invitation_code).await;
     let (other_state, _) = begin_invited_login(&other_app, invitation_code).await;
     assert!(owner_invite_cookie.starts_with("__Host-alphapulse_pending_invite="));
@@ -517,6 +534,24 @@ async fn redeem_invitation(app: &Router, invitation_code: &str) -> axum::respons
             Request::builder()
                 .method("POST")
                 .uri("/api/auth/invitations/redeem")
+                .header("content-type", "application/json")
+                .header("x-request-id", "auth-test-request")
+                .body(Body::from(format!(
+                    r#"{{"invitation_code":"{invitation_code}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn redeem_invitation_json(app: &Router, invitation_code: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/invitations/redeem")
+                .header("accept", "application/json")
                 .header("content-type", "application/json")
                 .header("x-request-id", "auth-test-request")
                 .body(Body::from(format!(

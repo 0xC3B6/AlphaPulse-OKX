@@ -1,13 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiRequestError,
   closePaperPosition,
   connectEvents,
+  fetchAuthStatus,
   fetchBtcMacro,
+  fetchBootstrap,
   fetchSnapshot,
   fetchStrategyRuns,
+  logout as logoutSession,
   openPaperOrder,
+  redeemInvitation,
+  resolveApiUrl,
 } from "./api";
 import { ConsoleShell } from "./ConsoleShell";
+import { InvitationAccessPage } from "./InvitationAccessPage";
 import { MacroPanel } from "./MacroPanel";
 import { MonitorPage } from "./MonitorPage";
 import {
@@ -31,6 +38,7 @@ import {
 } from "./uiFormat";
 import type {
   BackendEvent,
+  BootstrapResponse,
   BtcMacroSnapshot,
   DashboardSnapshot,
   PaperAccountSnapshot,
@@ -40,6 +48,13 @@ import type {
 
 const themeStorageKey = "alphapulse-theme";
 const languageStorageKey = "alphapulse-language";
+
+type AccessState =
+  | { kind: "checking" }
+  | { kind: "legacy" }
+  | { kind: "invitation" }
+  | { bootstrap: BootstrapResponse; kind: "authenticated" }
+  | { kind: "unavailable"; message: string };
 
 const emptyPaperAccount: PaperAccountSnapshot = {
   mode: "paper",
@@ -73,35 +88,11 @@ const emptySnapshot: DashboardSnapshot = {
 };
 
 export default function App() {
-  const [snapshot, setSnapshot] = useState<DashboardSnapshot>(emptySnapshot);
-  const [strategyRuns, setStrategyRuns] = useState<PaperAccountSnapshot[]>([
-    emptyPaperAccount,
-  ]);
-  const [macroSnapshot, setMacroSnapshot] = useState<BtcMacroSnapshot | null>(null);
-  const [macroLoading, setMacroLoading] = useState(false);
-  const [macroError, setMacroError] = useState<string | null>(null);
-  const [backendState, setBackendState] = useState<"connected" | "disconnected">(
-    "disconnected",
-  );
-  const [streamState, setStreamState] = useState<"connected" | "idle">("idle");
-  const [viewMode, setViewMode] = useState<ViewMode>("monitor");
-  const [filter, setFilter] = useState<Filter>("all");
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredTheme());
   const [language, setLanguage] = useState<Language>(() => readStoredLanguage());
-  const [selectedStrategyKey, setSelectedStrategyKey] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [tradingViewSymbol, setTradingViewSymbol] = useState<SymbolSnapshot | null>(null);
-  const [orderInstrument, setOrderInstrument] = useState("");
-  const [orderMargin, setOrderMargin] = useState("100");
-  const [orderLeverage, setOrderLeverage] = useState("10");
-  const [tradeBusy, setTradeBusy] = useState(false);
-  const [tradeError, setTradeError] = useState<string | null>(null);
-  const [notificationPermission, setNotificationPermission] = useState(() =>
-    "Notification" in window ? Notification.permission : "unsupported",
-  );
-  const notified = useRef(new Map<string, string>());
-  const macroRequest = useRef<Promise<void> | null>(null);
-  const copy = translations[language];
+  const [access, setAccess] = useState<AccessState>({ kind: "checking" });
+  const [accessAttempt, setAccessAttempt] = useState(0);
+  const [logoutBusy, setLogoutBusy] = useState(false);
 
   useEffect(() => {
     document.documentElement.dataset.theme = themeMode;
@@ -120,6 +111,163 @@ export default function App() {
     }
     localStorage.setItem(languageStorageKey, language);
   }, [language]);
+
+  useEffect(() => {
+    let active = true;
+
+    async function resolveAccess() {
+      try {
+        const status = await fetchAuthStatus();
+        if (!active) {
+          return;
+        }
+        if (status.mode === "disabled") {
+          setAccess({ kind: "legacy" });
+          return;
+        }
+        try {
+          const bootstrap = await fetchBootstrap();
+          if (!active) {
+            return;
+          }
+          applyServerPreferences(bootstrap, setLanguage, setThemeMode);
+          setAccess({ bootstrap, kind: "authenticated" });
+        } catch (error) {
+          if (!active) {
+            return;
+          }
+          if (isAuthRequired(error)) {
+            setAccess({ kind: "invitation" });
+            return;
+          }
+          setAccess({ kind: "unavailable", message: errorMessage(error) });
+        }
+      } catch (error) {
+        if (!active) {
+          return;
+        }
+        if (error instanceof ApiRequestError && error.status === 404) {
+          // Allow a rolling update from pre-auth builds to keep the legacy
+          // console usable until this release reaches every server.
+          setAccess({ kind: "legacy" });
+          return;
+        }
+        setAccess({ kind: "unavailable", message: errorMessage(error) });
+      }
+    }
+
+    void resolveAccess();
+    return () => {
+      active = false;
+    };
+  }, [accessAttempt]);
+
+  async function submitInvitation(invitationCode: string) {
+    const { login_path: loginPath } = await redeemInvitation(invitationCode);
+    window.location.assign(resolveApiUrl(loginPath));
+  }
+
+  function beginLogin() {
+    window.location.assign(resolveApiUrl("/auth/login"));
+  }
+
+  async function logout() {
+    if (access.kind !== "authenticated") {
+      return;
+    }
+    setLogoutBusy(true);
+    try {
+      await logoutSession(access.bootstrap.csrf_token);
+      setAccess({ kind: "invitation" });
+    } catch (error) {
+      setAccess({ kind: "unavailable", message: errorMessage(error) });
+    } finally {
+      setLogoutBusy(false);
+    }
+  }
+
+  if (access.kind === "checking") {
+    return <AccessLoading language={language} />;
+  }
+  if (access.kind === "invitation") {
+    return (
+      <InvitationAccessPage
+        language={language}
+        onLogin={beginLogin}
+        onSubmit={submitInvitation}
+      />
+    );
+  }
+  if (access.kind === "unavailable") {
+    return (
+      <AccessUnavailable
+        language={language}
+        message={access.message}
+        onRetry={() => {
+          setAccess({ kind: "checking" });
+          setAccessAttempt((attempt) => attempt + 1);
+        }}
+      />
+    );
+  }
+
+  return (
+    <Dashboard
+      language={language}
+      logoutBusy={logoutBusy}
+      onLanguageChange={setLanguage}
+      onLogout={access.kind === "authenticated" ? logout : undefined}
+      onThemeModeChange={setThemeMode}
+      session={access.kind === "authenticated" ? access.bootstrap : null}
+      themeMode={themeMode}
+    />
+  );
+}
+
+function Dashboard({
+  language,
+  logoutBusy,
+  onLanguageChange,
+  onLogout,
+  onThemeModeChange,
+  session,
+  themeMode,
+}: {
+  language: Language;
+  logoutBusy: boolean;
+  onLanguageChange: (language: Language) => void;
+  onLogout?: () => Promise<void>;
+  onThemeModeChange: (themeMode: ThemeMode) => void;
+  session: BootstrapResponse | null;
+  themeMode: ThemeMode;
+}) {
+  const [snapshot, setSnapshot] = useState<DashboardSnapshot>(emptySnapshot);
+  const [strategyRuns, setStrategyRuns] = useState<PaperAccountSnapshot[]>([
+    emptyPaperAccount,
+  ]);
+  const [macroSnapshot, setMacroSnapshot] = useState<BtcMacroSnapshot | null>(null);
+  const [macroLoading, setMacroLoading] = useState(false);
+  const [macroError, setMacroError] = useState<string | null>(null);
+  const [backendState, setBackendState] = useState<"connected" | "disconnected">(
+    "disconnected",
+  );
+  const [streamState, setStreamState] = useState<"connected" | "idle">("idle");
+  const [viewMode, setViewMode] = useState<ViewMode>("monitor");
+  const [filter, setFilter] = useState<Filter>("all");
+  const [selectedStrategyKey, setSelectedStrategyKey] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [tradingViewSymbol, setTradingViewSymbol] = useState<SymbolSnapshot | null>(null);
+  const [orderInstrument, setOrderInstrument] = useState("");
+  const [orderMargin, setOrderMargin] = useState("100");
+  const [orderLeverage, setOrderLeverage] = useState("10");
+  const [tradeBusy, setTradeBusy] = useState(false);
+  const [tradeError, setTradeError] = useState<string | null>(null);
+  const [notificationPermission, setNotificationPermission] = useState(() =>
+    "Notification" in window ? Notification.permission : "unsupported",
+  );
+  const notified = useRef(new Map<string, string>());
+  const macroRequest = useRef<Promise<void> | null>(null);
+  const copy = translations[language];
 
   useEffect(() => {
     let active = true;
@@ -372,10 +520,13 @@ export default function App() {
       language={language}
       lastScanAt={snapshot.last_scan_at_ms}
       notificationPermission={notificationPermission}
-      onLanguageChange={setLanguage}
+      onLanguageChange={onLanguageChange}
+      onLogout={onLogout}
       onRequestNotifications={requestNotifications}
-      onThemeModeChange={setThemeMode}
+      onThemeModeChange={onThemeModeChange}
       onViewModeChange={setViewMode}
+      session={session}
+      logoutBusy={logoutBusy}
       positionCount={terminalOverview.positionCount}
       strategyVersion={selectedStrategyPaper.strategy_version}
       streamState={streamState}
@@ -458,6 +609,83 @@ export default function App() {
       ) : null}
     </ConsoleShell>
   );
+}
+
+function AccessLoading({ language }: { language: Language }) {
+  const label =
+    language === "zh" ? "正在检查访问状态…" : language === "ja" ? "アクセス状態を確認中…" : "Checking access…";
+  return (
+    <main className="access-status-page" data-testid="access-loading">
+      <div className="access-status-card">
+        <span className="access-status-pulse" aria-hidden="true" />
+        <p>{label}</p>
+      </div>
+    </main>
+  );
+}
+
+function AccessUnavailable({
+  language,
+  message,
+  onRetry,
+}: {
+  language: Language;
+  message: string;
+  onRetry: () => void;
+}) {
+  const copy =
+    language === "zh"
+      ? {
+          body: "暂时无法确认你的访问状态，请检查网络或稍后重试。",
+          retry: "重新检查",
+          title: "访问暂不可用",
+        }
+      : language === "ja"
+        ? {
+            body: "アクセス状態を確認できませんでした。ネットワークを確認して再試行してください。",
+            retry: "再試行",
+            title: "アクセスを確認できません",
+          }
+        : {
+            body: "We could not confirm your access status. Check your connection and try again.",
+            retry: "Try again",
+            title: "Access is unavailable",
+          };
+  return (
+    <main className="access-status-page" data-testid="access-unavailable">
+      <section className="access-status-card access-status-error" aria-labelledby="access-unavailable-title">
+        <h1 id="access-unavailable-title">{copy.title}</h1>
+        <p>{copy.body}</p>
+        <p className="access-status-detail">{message}</p>
+        <button onClick={onRetry} type="button">{copy.retry}</button>
+      </section>
+    </main>
+  );
+}
+
+function applyServerPreferences(
+  bootstrap: BootstrapResponse,
+  setLanguage: (language: Language) => void,
+  setThemeMode: (theme: ThemeMode) => void,
+) {
+  const { locale, theme } = bootstrap.preferences;
+  if (locale === "zh" || locale === "en" || locale === "ja") {
+    setLanguage(locale);
+  }
+  if (theme === "light" || theme === "dark" || theme === "system") {
+    setThemeMode(theme);
+  }
+}
+
+function isAuthRequired(error: unknown): boolean {
+  return (
+    error instanceof ApiRequestError &&
+    (error.status === 401 || error.code === "AUTH_REQUIRED")
+  );
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function strategyRunKey(paper: PaperAccountSnapshot): string {

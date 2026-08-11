@@ -1,5 +1,7 @@
 import type {
   BackendEvent,
+  AuthStatus,
+  BootstrapResponse,
   BtcMacroSnapshot,
   ChartSnapshot,
   DashboardSnapshot,
@@ -40,6 +42,49 @@ export function resolveWebSocketUrl(
 
 export async function fetchSnapshot(): Promise<DashboardSnapshot> {
   return requestJson<DashboardSnapshot>("/api/snapshot");
+}
+
+export async function fetchAuthStatus(): Promise<AuthStatus> {
+  const response = await request("/api/auth/status");
+  if (!response.ok) {
+    throw await readApiError(response);
+  }
+
+  // During a rolling update, an older reverse proxy can still return the SPA
+  // document for this newly added endpoint. Treat an unrecognised successful
+  // response as the legacy, authentication-disabled deployment instead of
+  // blocking access behind a JSON parsing error.
+  try {
+    const body: unknown = await response.json();
+    return isAuthStatus(body) ? body : { mode: "disabled" };
+  } catch {
+    return { mode: "disabled" };
+  }
+}
+
+export async function fetchBootstrap(): Promise<BootstrapResponse> {
+  return requestJson<BootstrapResponse>("/api/bootstrap");
+}
+
+export async function redeemInvitation(invitationCode: string): Promise<{ login_path: string }> {
+  return requestJson<{ login_path: string }>("/api/auth/invitations/redeem", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ invitation_code: invitationCode }),
+  });
+}
+
+export async function logout(csrfToken: string): Promise<void> {
+  const response = await request("/api/auth/logout", {
+    method: "POST",
+    headers: { "X-CSRF-Token": csrfToken },
+  });
+  if (!response.ok) {
+    throw await readApiError(response);
+  }
 }
 
 export async function fetchBtcMacro(): Promise<BtcMacroSnapshot> {
@@ -136,25 +181,69 @@ export function connectEvents(
   });
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(resolveApiUrl(path), {
+export class ApiRequestError extends Error {
+  readonly code: string | null;
+  readonly status: number;
+
+  constructor(message: string, status: number, code: string | null = null) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function request(path: string, init?: RequestInit): Promise<Response> {
+  return fetch(resolveApiUrl(path), {
     credentials: "same-origin",
     ...init,
   });
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await request(path, init);
   if (!response.ok) {
-    throw new Error(await readErrorMessage(response));
+    throw await readApiError(response);
   }
   return response.json();
 }
 
-async function readErrorMessage(response: Response): Promise<string> {
+async function readApiError(response: Response): Promise<ApiRequestError> {
+  const text = await response.text();
   try {
-    const body = (await response.json()) as { message?: unknown };
+    const body = JSON.parse(text) as {
+      error?: { code?: unknown; message_key?: unknown };
+      message?: unknown;
+    };
+    if (typeof body.error?.code === "string") {
+      const message =
+        typeof body.error.message_key === "string"
+          ? body.error.message_key
+          : body.error.code;
+      return new ApiRequestError(
+        message,
+        response.status,
+        body.error.code,
+      );
+    }
     if (typeof body.message === "string" && body.message.length > 0) {
-      return body.message;
+      return new ApiRequestError(body.message, response.status);
     }
   } catch {
     // Fall back to the HTTP status when the backend returns a non-JSON error.
   }
-  return `request failed: ${response.status}`;
+  return new ApiRequestError(
+    text.trim() || `request failed: ${response.status}`,
+    response.status,
+  );
+}
+
+function isAuthStatus(value: unknown): value is AuthStatus {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { mode?: unknown }).mode !== undefined &&
+    ((value as { mode?: unknown }).mode === "disabled" ||
+      (value as { mode?: unknown }).mode === "oidc")
+  );
 }

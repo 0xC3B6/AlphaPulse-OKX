@@ -654,7 +654,7 @@ describe("App", () => {
   it("renders the radar title and connection status", async () => {
     mockSnapshot({ symbols: [], last_scan_at_ms: null, websocket_connected: false, paper });
     render(<App />);
-    expect(screen.getByTestId("figma-sidebar")).toHaveTextContent("CRYPTO");
+    expect(await screen.findByTestId("figma-sidebar")).toHaveTextContent("CRYPTO");
     expect(screen.getByTestId("figma-radar-header")).toHaveTextContent("Radar");
     await screen.findByText("暂无合约数据");
   });

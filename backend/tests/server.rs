@@ -26,6 +26,28 @@ async fn health_route_returns_ok() {
 }
 
 #[tokio::test]
+async fn auth_status_reports_the_legacy_mode_when_auth_is_not_initialized() {
+    let router = build_router(AppConfig::default(), RadarState::default());
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({ "mode": "disabled" })
+    );
+}
+
+#[tokio::test]
 async fn snapshot_route_returns_empty_symbol_list_initially() {
     let router = build_router(AppConfig::default(), RadarState::default());
 
